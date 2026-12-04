@@ -22,6 +22,12 @@ SAVE_SVG = True                  # save under figures/rsa_from_peristim/
 MIN_TRIALS_PER_COND = 4          # drop conditions (NPZ files) with fewer trials
 MIN_VALID_FEATURES = 2           # trial must have at least this many channels
 
+def _axis_label(val, axis: str) -> str:
+    # val is a str (both axes) or a dict with "x"/"y" keys
+    if isinstance(val, dict):
+        return str(val.get(axis, val.get("y", val.get("x", ""))))
+    return str(val)
+
 def _prepare_rsa_fig_dir(fig_dir: Path | str, target: str) -> Path:
     """
     Create and return the target-specific RSA figure directory.
@@ -540,7 +546,7 @@ def _plot_movement_mask_debug(
         out_svg = (
             target_fig_dir / f"debug_{source}_movement_criterion_"
             f"baseline{int(base_win[0])}-{int(base_win[1])}"
-            f"movement{int(resp_win[0])}-{int(resp_win[1])}.png"
+            f"movement{int(resp_win[0])}-{int(resp_win[1])}.svg"
             if SAVE_SVG else None
         )
 
@@ -603,7 +609,7 @@ def _plot_stim_mask_debug(
     
     out_svg = (
         target_fig_dir / f"debug_{source}_stim_criterion_"
-        f"poststim{int(stim_win[0])}-{int(stim_win[1])}.png"
+        f"poststim{int(stim_win[0])}-{int(stim_win[1])}.svg"
         if SAVE_SVG else None
     )
 
@@ -673,6 +679,7 @@ def _plot_rdm_with_block_ticks(
     ax: plt.Axes | None = None,
     vmin: float = -1.0,
     vmax: float = 1.0,
+    block_labels_x: list[str] | None = None,
 ):
     """fos.path.relpath(out_svg
     Plot *similarity* matrix (correlation r in [-1, 1]) with:
@@ -707,12 +714,13 @@ def _plot_rdm_with_block_ticks(
     ax.set_xticks([])
     ax.set_yticks([])
 
-    for c, lab in zip(centers, block_labels):
-        ax.text(c, -0.02, lab, transform=ax.get_xaxis_transform(),
+    labels_x = block_labels_x or block_labels
+    for c, lab_y, lab_x in zip(centers, block_labels, labels_x):
+        ax.text(c, -0.02, lab_x, transform=ax.get_xaxis_transform(),
                  ha="right", va="top", rotation=45, rotation_mode="anchor",
-                 fontsize=8, clip_on=False)
-        ax.text(-0.02, c, lab, transform=ax.get_yaxis_transform(),
-                 ha="right", va="center", fontsize=8, clip_on=False)
+                 fontsize=10, clip_on=False)
+        ax.text(-0.02, c, lab_y, transform=ax.get_yaxis_transform(),
+                 ha="right", va="center", fontsize=10, clip_on=False)
 
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
     cb.set_label("Correlation (r)")
@@ -860,6 +868,136 @@ def _pairwise_silhouette(
 
     return S, P
 
+def _pairwise_lda(
+    blocks: list[Block],
+    metric: str = "balanced_accuracy",
+    n_splits: int = 5,
+    n_repeats: int = 5,
+    shrinkage: str | float | None = "auto",
+    n_perm: int = 0,
+    tail: str = "greater",
+    rng=None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    K x K cross-validated LDA separability, two conditions at a time; NaN diagonal.
+
+    Answers "given one trial's evoked response, how reliably can you tell which
+    of these two conditions it came from". Chance is 0.5 for balanced_accuracy
+    and for auc, so 0.5 means the two conditions are indistinguishable and 1.0
+    means perfectly separable.
+
+    The score MUST be cross-validated here. Features are (channel, timebin)
+    pairs, so a block is trials x (n_ch * n_t) -- hundreds of features against
+    tens of trials. An unregularised LDA separates any two such conditions
+    perfectly in-sample, so resubstitution accuracy is always 1.0 and says
+    nothing. For the same reason the discriminant is fit with Ledoit-Wolf
+    shrinkage (solver="lsqr"), since the within-class covariance is singular.
+
+    Channels are selected exactly as in _build_rsm_pairwise: the union of the
+    two blocks' masks, expanded across timebins.
+
+    If n_perm > 0, each pair also gets a null built by shuffling the two
+    conditions' trial labels and re-running the whole cross-validation, so the
+    p-value accounts for the fitting as well as the scoring.
+
+    Args:
+        blocks: per-condition Blocks, already z-scored (X_z set)
+        metric: "balanced_accuracy" (default) or "auc"
+        n_splits: CV folds, capped at the smaller class's trial count
+        n_repeats: independent fold shufflings to average over. With this few
+            trials a single split is noisy -- across seeds the score moved by up
+            to 0.3 on the weakest pairs -- so the score is the mean over repeats
+        shrinkage: passed to LinearDiscriminantAnalysis; "auto" is Ledoit-Wolf
+        n_perm: label-shuffle permutations per pair; 0 skips the test
+        tail: "greater" (separability above chance) or "two-sided"
+        rng: seed or Generator
+
+    Returns:
+        (ACC, P): K x K score matrix and uncorrected empirical p-values, both
+            NaN on the diagonal and NaN where a pair could not be tested.
+    """
+    try:
+        from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
+        from sklearn.model_selection import RepeatedStratifiedKFold, cross_val_score
+    except ImportError as e:  # pragma: no cover
+        raise ImportError("pairwise LDA needs scikit-learn; pip install scikit-learn") from e
+
+    K = len(blocks)
+    ACC = np.full((K, K), np.nan)
+    P = np.full((K, K), np.nan)
+    if K < 2:
+        logger.info(f"[lda-pair] {K} condition(s); pairwise LDA needs >=2, skipping")
+        return ACC, P
+
+    scoring = {"balanced_accuracy": "balanced_accuracy", "auc": "roc_auc"}.get(metric)
+    if scoring is None:
+        raise ValueError(f"metric must be 'balanced_accuracy' or 'auc', got {metric!r}")
+
+    if n_perm > 0:
+        p_floor = 1.0 / (n_perm + 1.0)
+        n_pairs = K * (K - 1) // 2
+        if p_floor * n_pairs > 0.05:
+            logger.warning(
+                f"[lda-pair][warn] p floor {p_floor:.4f} x {n_pairs} pairs > 0.05; "
+                f"no pair can reach q<0.05. Need n_perm >~ {int(n_pairs / 0.05)}."
+            )
+        # every permutation refits the whole CV, so cost is pairs x perms x splits x repeats
+        logger.info(
+            f"[lda-pair] permutation test: {n_pairs} pairs x {n_perm} perms x "
+            f"{n_splits}x{n_repeats} fits; expect this to be slow"
+        )
+
+    rng = np.random.default_rng(rng)
+    seed_seq = rng.integers(0, 2**31 - 1)  # one stable seed, folds vary per pair below
+
+    for i in range(K):
+        for j in range(i + 1, K):
+            bi, bj = blocks[i], blocks[j]
+            pair_mask = bi.move_mask | bj.move_mask
+            if not pair_mask.any():
+                pair_mask = np.ones(bi.n_ch, bool)
+            pair_mask = np.repeat(pair_mask, bi.n_t)  # channel mask -> feature mask
+
+            Xi, Xj = bi.X_z[:, pair_mask], bj.X_z[:, pair_mask]
+            Xi = Xi[np.isfinite(Xi).all(axis=1)]
+            Xj = Xj[np.isfinite(Xj).all(axis=1)]
+
+            n_min = min(len(Xi), len(Xj))
+            if n_min < 2:
+                continue
+            k_folds = int(min(n_splits, n_min))
+            if k_folds < 2:
+                continue
+
+            X = np.vstack([Xi, Xj])
+            y = np.r_[np.zeros(len(Xi), int), np.ones(len(Xj), int)]
+
+            def _score(labels, fold_seed):
+                clf = LinearDiscriminantAnalysis(solver="lsqr", shrinkage=shrinkage)
+                cv = RepeatedStratifiedKFold(n_splits=k_folds, n_repeats=n_repeats,
+                                             random_state=fold_seed)
+                return float(np.mean(cross_val_score(clf, X, labels, cv=cv, scoring=scoring)))
+
+            obs = _score(y, int(seed_seq))
+            if not np.isfinite(obs):
+                continue
+            ACC[i, j] = ACC[j, i] = obs
+
+            if n_perm > 0:
+                null = np.empty(n_perm)
+                perm = y.copy()
+                for pi in range(n_perm):
+                    rng.shuffle(perm)  # in-place, preserves class sizes
+                    null[pi] = _score(perm, int(seed_seq))
+                P[i, j] = P[j, i] = _null_pvalue(obs, null, tail)
+
+    n_done = int(np.isfinite(ACC[np.triu_indices(K, 1)]).sum())
+    logger.info(
+        f"[lda-pair] {metric}: {n_done}/{K*(K-1)//2} pairs scored "
+        f"({n_splits}-fold CV x{n_repeats} repeats, shrinkage={shrinkage})"
+    )
+    return ACC, P
+
 def _within_condition_consistency(
     RSM: np.ndarray, block_sizes: list[int]
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -883,35 +1021,73 @@ def _within_condition_consistency(
         n_pairs[k] = vals.size
     return mean_r, n_pairs
 
-def _plot_pairwise_silhouette(
+def _mean_block_correlation(RSM: np.ndarray, block_sizes: list[int]) -> np.ndarray:
+    """
+    K x K mean trial-to-trial correlation, averaged within each RSM block.
+    Off-diagonal: mean over all cross-condition trial pairs.
+    Diagonal: within-condition mean, excluding self-correlations
+    (same as _within_condition_consistency).
+    """
+    offs = np.r_[0, np.cumsum(block_sizes)]
+    K = len(block_sizes)
+    M = np.full((K, K), np.nan)
+    for i in range(K):
+        for j in range(i + 1, K):
+            vals = RSM[offs[i]:offs[i + 1], offs[j]:offs[j + 1]]
+            vals = vals[np.isfinite(vals)]
+            if vals.size:
+                M[i, j] = M[j, i] = float(vals.mean())
+    M[np.diag_indices(K)] = _within_condition_consistency(RSM, block_sizes)[0]
+    return M
+
+def _plot_pairwise_comparison(
     S: np.ndarray,
     block_labels: list[str],
     title: str,
     out_svg: Path | None,
     out_base: Path | None = None,
     vmax: float | None = None,
+    vmin: float | None = None,
     annotate: bool = True,
     diag_values: np.ndarray | None = None,
     ax: plt.Axes | None = None,
     qvals: np.ndarray | None = None,
     footnote: str | None = None,
+    block_labels_x: list[str] | None = None,
+    cbar_label: str = "Pairwise silhouette",
+    cell_in: float = 0.7,
+    fontsize: float = 10,
+    cmap: str = "RdBu_r",
 ):
     """
-    Heatmap of the K x K pairwise silhouette matrix. Diagonal is undefined and
+    Heatmap of any K x K pairwise condition-comparison matrix. Used for the
+    silhouette scores, the cross-validated LDA separability and the mean
+    block correlation, which is why it takes the value matrix rather than
+    computing one. NaN cells (e.g. the undefined silhouette/LDA diagonal) are
     rendered as a distinct 'bad' color, not as zero.
 
-    vmax: color limit; symmetric about 0 so that 0 (= no separation) sits at the
-    midpoint of the diverging map. Defaults to the largest finite |S|.
+    S: the K x K matrix of pairwise values; finite diagonal entries are colored
+    and annotated like any other cell.
+
+    vmin/vmax: color limits. Left unset they default symmetric about 0, which
+    suits silhouette (0 = no separation sits mid-map). For a score whose chance
+    level is not 0, pass them explicitly -- LDA passes vmin=0.5, vmax=1.0.
 
     diag_values: optional length-K values printed on the (uncolored) diagonal --
-    intended for within-condition mean correlation. These are a DIFFERENT
-    quantity from the off-diagonal silhouettes and are deliberately left off the
-    color scale; say so via footnote.
+    e.g. within-condition mean correlation alongside silhouette. These are a
+    DIFFERENT quantity from the off-diagonal values and are deliberately left
+    off the color scale; say so via footnote.
+
+    qvals: optional K x K BH-adjusted p-values; cells below 0.05 are starred.
+
+    cell_in: inches per cell, so annotations fit regardless of K.
+    fontsize: base font size; annotations, ticks and footnote scale from it.
     """
+    K = len(block_labels)
     own_fig = ax is None
     if own_fig:
-        fig, ax = plt.subplots(figsize=(1.0 + 0.55 * len(block_labels),
-                                        1.0 + 0.55 * len(block_labels)))
+        side = max(3.0, cell_in * K)
+        fig, ax = plt.subplots(figsize=(side + 1.5, side + 1.0))
     else:
         fig = ax.figure
 
@@ -919,40 +1095,46 @@ def _plot_pairwise_silhouette(
     if vmax is None:
         vmax = float(np.max(np.abs(S[finite]))) if finite.any() else 1.0
         vmax = max(vmax, 1e-3)
+    if vmin is None:
+        vmin = -vmax
 
-    cmap = plt.colormaps["RdBu_r"].copy()
+    cmap = plt.colormaps[cmap].copy()
     cmap.set_bad("0.85")  # undefined pairs and the diagonal
 
     im = ax.imshow(
-        np.ma.masked_invalid(S), cmap=cmap, vmin=-vmax, vmax=vmax,
+        np.ma.masked_invalid(S), cmap=cmap, vmin=vmin, vmax=vmax,
         origin="upper", interpolation="nearest", aspect="equal",
     )
 
-    K = len(block_labels)
     ax.set_xticks(range(K))
     ax.set_yticks(range(K))
-    ax.set_xticklabels(block_labels, rotation=45, ha="right", fontsize=8)
-    ax.set_yticklabels(block_labels, fontsize=8)
+    ax.set_xticklabels(block_labels_x or block_labels, rotation=45, ha="right",
+                       rotation_mode="anchor", fontsize=fontsize)
+    ax.set_yticklabels(block_labels, fontsize=fontsize)
     ax.set_xticks(np.arange(K + 1) - 0.5, minor=True)
     ax.set_yticks(np.arange(K + 1) - 0.5, minor=True)
     ax.grid(which="minor", color="white", linewidth=0.8)
     ax.tick_params(which="minor", length=0)
-    ax.set_title(title, fontsize=9)
+    ax.tick_params(which="major", length=3)
+    ax.set_title(title, fontsize=fontsize + 1)
 
+    annot_fs = fontsize - 1
     if annotate:
         for i in range(K):
             for j in range(K):
-                if i == j or not np.isfinite(S[i, j]):
+                if not np.isfinite(S[i, j]):
                     continue
                 txt = f"{S[i, j]:.2f}"
                 if qvals is not None:
                     stars = _p_stars(qvals[i, j])
                     if stars:
                         txt += f"$^{{{stars}}}$"
-                # white text on saturated cells, black on pale ones
-                color = "white" if abs(S[i, j]) > 0.6 * vmax else "black"
+                # Pick text color from the cell's rendered luminance
+                r, g, b, _ = im.cmap(im.norm(S[i, j]))
+                lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                color = "black" if lum > 0.5 else "white"
                 ax.text(j, i, txt, ha="center", va="center",
-                        fontsize=7, color=color)
+                        fontsize=annot_fs, color=color)
 
     if diag_values is not None:
         for k in range(min(K, len(diag_values))):
@@ -960,14 +1142,15 @@ def _plot_pairwise_silhouette(
                 continue
             # diagonal is uncolored, so always dark text
             ax.text(k, k, f"{diag_values[k]:.2f}", ha="center", va="center",
-                    fontsize=7, color="0.25", style="italic")
-            
+                    fontsize=annot_fs, color="0.25", style="italic")
+
     cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cb.set_label("Pairwise silhouette")
-    
+    cb.set_label(cbar_label, fontsize=fontsize)
+    cb.ax.tick_params(labelsize=fontsize - 1)
+
     if footnote:
-        fig.text(0.98, 0.02, footnote, ha="right", va="bottom",
-                 fontsize=7, color="0.35")
+        fig.text(0.98, 0.01, footnote, ha="right", va="bottom",
+                 fontsize=fontsize - 2, color="0.35")
     if own_fig:
         fig.tight_layout()
         if out_svg is not None:
@@ -999,12 +1182,6 @@ def run_time_domain_corr(
     """
     cond_label_extras = cond_label_extras or {}
     skip_conds = set(skip_conds or [])
-
-    if peri_root is None:
-        raise ValueError("run_time_domain_corr requires peri_root. Pass PERI_ROOT from config_loading.")
-
-    if out_base is None:
-        raise ValueError("run_time_domain_corr requires out_base. Pass OUT_BASE from config_loading.")
 
     peri_root = Path(peri_root)
     out_base = Path(out_base)
@@ -1177,14 +1354,17 @@ def run_time_domain_corr(
     # labels and title pieces that don't depend on channel_criterion -- computed once
     target_disp = {"target_A": "Left reaches", "target_B": "Right reaches"}.get(target, target.replace("_", " "))
 
-    def _label_for_block(block: Block, cond_label_extras: dict) -> str:
+    def _label_for_block(block: Block, cond_label_extras: dict, axis: str = "y") -> str:
         if block.target == "at_rest":
-            return cond_label_extras.get("at_rest", "At rest")
-        if block.is_baseline:
-            return cond_label_extras.get("Baseline", "Baseline")
-        return cond_label_extras.get(block.cond, f"Cond {block.cond}")
+            val = cond_label_extras.get("at_rest", "At rest")
+        elif block.is_baseline:
+            val = cond_label_extras.get("Baseline", "Baseline")
+        else:
+            val = cond_label_extras.get(block.cond, f"Cond {block.cond}")
+        return _axis_label(val, axis)
 
-    block_labels_t = [_label_for_block(block, cond_label_extras) for block in blocks]
+    block_labels_t = [_label_for_block(b, cond_label_extras, "y") for b in blocks]
+    block_labels_x = [_label_for_block(b, cond_label_extras, "x") for b in blocks]
 
     # Global union of channels that pass the stim criterion in *any* condition,
     # used as a single fixed channel set for the "stim" criterion (instead of
@@ -1262,9 +1442,14 @@ def run_rsa(
     move_alpha: float = 0.05,
     stim_alpha: float = 0.05,
     sil_vmax: float | None = None,
+    sil_vmin: float | None = None,
     sil_n_perm: int = 1000,
     sil_tail: str = "greater",
     sil_seed: int | None = 0,
+    run_lda: bool = False,
+    lda_metric: str = "balanced_accuracy",
+    lda_n_perm: int = 0,
+    lda_n_splits: int = 5,
     debug_masks: bool = False,
     peri_root: Path | str | None = None,
     out_base: Path | str | None = None,
@@ -1503,14 +1688,17 @@ def run_rsa(
     # labels and title pieces that don't depend on channel_criterion -- computed once
     target_disp = {"target_A": "Left reaches", "target_B": "Right reaches"}.get(target, target.replace("_", " "))
 
-    def _label_for_block(block: Block, cond_label_extras: dict) -> str:
+    def _label_for_block(block: Block, cond_label_extras: dict, axis: str = "y") -> str:
         if block.target == "at_rest":
-            return cond_label_extras.get("at_rest", "At rest")
-        if block.is_baseline:
-            return cond_label_extras.get("Baseline", "Baseline")
-        return cond_label_extras.get(block.cond, f"Cond {block.cond}")
+            val = cond_label_extras.get("at_rest", "At rest")
+        elif block.is_baseline:
+            val = cond_label_extras.get("Baseline", "Baseline")
+        else:
+            val = cond_label_extras.get(block.cond, f"Cond {block.cond}")
+        return _axis_label(val, axis)
 
-    block_labels_t = [_label_for_block(block, cond_label_extras) for block in blocks]
+    block_labels_t = [_label_for_block(b, cond_label_extras, "y") for b in blocks]
+    block_labels_x = [_label_for_block(b, cond_label_extras, "x") for b in blocks]
 
     # Global union of channels that pass the stim criterion in *any* condition,
     # used as a single fixed channel set for the "stim" criterion (instead of
@@ -1582,7 +1770,7 @@ def run_rsa(
 
         out_svg = (
             target_fig_dir / f"RSA_{source}_{criterion or 'all-ch'}_criterion_"
-            f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.png"
+            f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.svg"
             if SAVE_SVG else None
         )
 
@@ -1595,7 +1783,31 @@ def run_rsa(
             out_base=out_base,
             vmin=vmin,
             vmax=vmax,
+            block_labels_x=block_labels_x,
         )
+        M_corr = _mean_block_correlation(RSM, sizes_t)
+        if np.isfinite(M_corr).any():
+            corr_svg = (
+                target_fig_dir / f"mean_corr_{source}_{criterion or 'all-ch'}_criterion_"
+                f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.svg"
+                if SAVE_SVG else None
+            )
+            corr_rel = _plot_pairwise_comparison(
+                M_corr,
+                block_labels_t,
+                f"Mean correlation matrix\n{target_disp} ({source}, criterion={criterion or 'all-ch'}, {kept_ch} channels)\n"
+                f"{int(poststim_win_ms[0])} to {int(poststim_win_ms[1])} ms post-stim",
+                vmin=vmin,
+                vmax=vmax,
+                footnote="Mean trial-pair r per RSA block; diagonal excludes self-pairs",
+                out_svg=corr_svg,
+                out_base=out_base,
+                block_labels_x=block_labels_x,
+                cbar_label="Mean correlation (r)",
+            )
+            if corr_rel is not None:
+                logger.info(f"[corr-pair]{'':<7} figure saved  {corr_rel}")
+
         S_pair, P_pair = _pairwise_silhouette(
             RSM, sizes_t, n_perm=sil_n_perm, tail=sil_tail, rng=sil_seed,
         )
@@ -1619,25 +1831,66 @@ def run_rsa(
         if np.isfinite(S_pair).any():
             sil_svg = (
                 target_fig_dir / f"silhouette_{source}_{criterion or 'all-ch'}_criterion_"
-                f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.png"
+                f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.svg"
                 if SAVE_SVG else None
             )
             star_note = ("  * - q<0.05 vs shuffle null (BH-corrected)"
                 if Q_pair is not None else "")
-            sil_rel = _plot_pairwise_silhouette(
+            sil_rel = _plot_pairwise_comparison(
                 S_pair,
                 block_labels_t,
                 f"Silhouette score matrix\n{target_disp} ({source}, criterion={criterion or 'all-ch'}, {kept_ch} channels)\n"
                 f"{int(poststim_win_ms[0])} to {int(poststim_win_ms[1])} ms post-stim",
                 vmax=sil_vmax,
+                vmin=sil_vmin,
                 diag_values=cons_r,
                 qvals=Q_pair,
                 footnote=f"Diagonal = within-condition correlation{star_note}",
                 out_svg=sil_svg,
                 out_base=out_base,
+                block_labels_x=block_labels_x,
             )
         if sil_rel is not None:
             logger.info(f"[sil-pair]{'':<8} figure saved  {sil_rel}")
+
+        if run_lda:
+            ACC_pair, P_lda = _pairwise_lda(
+                blocks, metric=lda_metric, n_splits=lda_n_splits,
+                n_perm=lda_n_perm, rng=sil_seed,
+            )
+            Q_lda = _fdr_adjust_pairs(P_lda) if lda_n_perm > 0 else None
+            iu = np.triu_indices(len(blocks), 1)
+            vals = ACC_pair[iu][np.isfinite(ACC_pair[iu])]
+            if vals.size:
+                logger.info(
+                    f"[lda-pair] {criterion or 'all-ch'}: {lda_metric} "
+                    f"median={np.median(vals):.3f} min={vals.min():.3f} max={vals.max():.3f} "
+                    f"(chance 0.5)"
+                )
+                lda_svg = (
+                    target_fig_dir / f"LDA_{source}_{criterion or 'all-ch'}_criterion_"
+                    f"poststim{int(poststim_win_ms[0])}-{int(poststim_win_ms[1])}.svg"
+                    if SAVE_SVG else None
+                )
+                lda_star = ("  * - q<0.05 vs shuffle null (BH-corrected)"
+                            if Q_lda is not None else "")
+                lda_rel = _plot_pairwise_comparison(
+                    ACC_pair,
+                    block_labels_t,
+                    f"Pairwise LDA separability\n{target_disp} ({source}, criterion={criterion or 'all-ch'}, {kept_ch} channels)\n"
+                    f"{int(poststim_win_ms[0])} to {int(poststim_win_ms[1])} ms post-stim",
+                    vmin=0.5, vmax=1.0,          # 0.5 = chance for both metrics
+                    qvals=Q_lda,
+                    footnote=f"CV accuracy, chance = 0.5{lda_star}",
+                    out_svg=lda_svg,
+                    out_base=out_base,
+                    block_labels_x=block_labels_x,
+                    cbar_label="Accuracy" if lda_metric ==     "balanced_accuracy" else "AUC",
+                    cmap="Reds"
+                )
+                if lda_rel is not None:
+                    logger.info(f"[lda-pair]{'':<8} figure saved  {lda_rel}")
+
             
         crit_label = criterion or "all-ch"
         tag = f"[rsa-{crit_label}]"
