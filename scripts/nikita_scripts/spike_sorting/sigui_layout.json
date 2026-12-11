@@ -1,0 +1,10 @@
+{
+  "zone1": ["curation", "spikelist"],
+  "zone2": ["unitlist", "merge"],
+  "zone3": ["spikeamplitude", "spikerate", "spikedepth", "trace"],
+  "zone4": [],
+  "zone5": ["probe"],
+  "zone6": ["ndscatter", "similarity"],
+  "zone7": ["waveform"],
+  "zone8": ["correlogram", "isi", "metrics", "maintemplate", "mainsettings"]
+}

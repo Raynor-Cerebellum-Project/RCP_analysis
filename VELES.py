@@ -49,9 +49,9 @@ PROCESS_ONLY = [11, 12, 14, 15, 16, 17, 18] # s22 - 1to40 pulse stim vs control
 
 # PROCESS_ONLY = [1, 3, 4, 5, 6, 7, 8, 9, 10] # s22 - continuous stim vs control
 
+# PROCESS_ONLY = [4, 6, 10] # s11 - 40p stim (400Hz, 130Hz) vs control
 # PROCESS_ONLY = [3, 12] # s12 - 40p stim vs control
-# PROCESS_ONLY = [1, 17, 18] # s22 - 40p stim vs control
-
+# PROCESS_ONLY = [17, 18] # s22 - 40p stim vs control
 
 # PROCESS_ONLY = [15, 16, 17]
 
@@ -65,11 +65,11 @@ PROCESS_ONLY = [11, 12, 14, 15, 16, 17, 18] # s22 - 1to40 pulse stim vs control
 # PROCESS_ONLY = [14, 11, 8, 3]
 # PROCESS_ONLY = [3, 8, 11]
 # PROCESS_ONLY = [3, 29, 30, 31]
-# PROCESS_ONLY = [17,18]
 # PROCESS_ONLY = [3]
 # PROCESS_ONLY = [18]
 # PROCESS_ONLY = [17]
 # PROCESS_ONLY = [4]
+# PROCESS_ONLY = []
 
 SCRIPTS = [
     # "preprocessing_scripts/OCR_frame_correction.py",
@@ -82,8 +82,6 @@ SCRIPTS = [
     # "preprocessing_scripts/make_aligned_npz_and_mat.py",
     # "preprocessing_scripts/extract_peri_stim.py",
     # "preprocessing_scripts/inspect_kinematics_trajectories.py",
-    # "preprocessing_scripts/sort_nprw_kilosort4.py",
-    # "preprocessing_scripts/segment_sorted_units_by_condition.py",
     ### RUN ^ inspect_kinematics_trajectories.py to check for remaining bad traces -> add bad traces to /config/manual_trial_remove.csv
     ### RERUN extract_peri_stim.py
 
@@ -97,14 +95,23 @@ SCRIPTS = [
     # "analysis_scripts/RSA_calculation.py",
     # "analysis_scripts/plot_firing_rates.py",
     # "analysis_scripts/plot_peri_stim_raster.py",
-    "analysis_scripts/plot_inta_reaching.py",
     # "analysis_scripts/plot_stim_group_responses.py",
     # "analysis_scripts/plot_stim_response_overlays.py",
     # "analysis_scripts/plot_cluster_stim_responses.py",
 
     # "scripts/nikita_scripts/plotting_scripts/plot_nprw_hpf_traces.py"
 
+    # spike sorting
+    # "preprocessing_scripts/spikeinterface_curation.py",
+    # "preprocessing_scripts/segment_sorted_units_by_condition.py",
+    # "analysis_scripts/plot_inta_reaching.py",
 
+    # utah array spike sorting (M1i default; set RCP_UA_ARRAYS or --arrays for SMA/PMd/M1s)
+    "preprocessing_scripts/sort_ua_arrays.py",
+    # "preprocessing_scripts/ua_spikeinterface_curation.py",
+    # "preprocessing_scripts/segment_ua_sorted_units_by_condition.py",
+
+    # lfp
     # "preprocessing_scripts/analyze_lfp_bands.py",
     # "scripts/nikita_scripts/lfp_processing/plot_lfp_cleaner.py",
     # "scripts/nikita_scripts/plotting_scripts/combine_UA_gifs.py",

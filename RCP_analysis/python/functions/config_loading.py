@@ -92,6 +92,15 @@ if PARAMS is not None:
         INTAN_ROOT = None
         NPRW_AUX_DATA = None
         NPRW_CKPT_ROOT = None
+        BR_ROOT = None
+        VIDEO_ROOT = None
+        VOG_ROOT = None
+        BEHV_AUX_DATA = None
+        UA_AUX_DATA = None
+        BEHV_CKPT_ROOT = None
+        UA_CKPT_ROOT = None
+        VOG_CKPT_ROOT = None
+        SPIKESORTING_CKPT_ROOT = None
 else:
     SESSION_LOC = None
     OUT_BASE = None
@@ -103,4 +112,13 @@ else:
     INTAN_ROOT = None
     NPRW_AUX_DATA = None
     NPRW_CKPT_ROOT = None
+    BR_ROOT = None
+    VIDEO_ROOT = None
+    VOG_ROOT = None
+    BEHV_AUX_DATA = None
+    UA_AUX_DATA = None
+    BEHV_CKPT_ROOT = None
+    UA_CKPT_ROOT = None
+    VOG_CKPT_ROOT = None
+    SPIKESORTING_CKPT_ROOT = None
 

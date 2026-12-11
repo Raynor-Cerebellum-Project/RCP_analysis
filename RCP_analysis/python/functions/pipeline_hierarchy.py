@@ -24,6 +24,9 @@ SCRIPT_STATUS_COLUMNS: dict[str, str] = {
     "extract_peri_stim.py": "extract_peri",
     "sort_nprw_kilosort4.py": "sort_nprw",
     "segment_sorted_units_by_condition.py": "segment_sorted",
+    "sort_ua_arrays.py": "sort_ua",
+    "ua_spikeinterface_curation.py": "sort_ua",
+    "segment_ua_sorted_units_by_condition.py": "segment_ua",
     "inspect_kinematics_trajectories.py": "manual_inspection",
     "analyze_lfp_bands.py": "lfp_bands",
     "plot_lfp_cleaner.py": "plot_lfp",
@@ -56,6 +59,8 @@ COLUMN_DEPENDENCIES: dict[str, list[str]] = {
     "extract_peri": ["make_aligned"],
     "sort_nprw": ["compute_shifts"],
     "segment_sorted": ["sort_nprw", "extract_peri"],
+    "sort_ua": ["compute_shifts"],
+    "segment_ua": ["sort_ua", "extract_peri"],
 
     # LFP scripts depend only on OCR and DLC
     "lfp_bands": ["OCR", "DLC"],

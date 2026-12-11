@@ -121,10 +121,29 @@ def _get_bad_channels_intan(file_path, high_threshold=4.5e6):
                 continue
     return bad_channels
 
+def _find_utah_imp_file(imp_dir: Path, port: str = "A") -> Path | None:
+    """Resolve Utah impedance file in `imp_dir` for Port A or Port B."""
+    p = str(port or "A").strip().upper()
+    if p not in ("A", "B"):
+        p = "A"
+    for cand in (
+        imp_dir / f"Utah_imp_start_Port{p}",
+        imp_dir / f"Utah_imp_Port_{p}",
+        imp_dir / f"Utah_imp_Port{p}",
+    ):
+        if cand.exists():
+            return cand
+    for cand in sorted(imp_dir.iterdir()):
+        if cand.is_file() and "utah" in cand.name.lower() and f"port{p.lower()}" in cand.name.lower().replace("_", ""):
+            return cand
+    return None
+
+
 def get_session_impedances(session_loc, 
                            utah_high_thresh=800, 
                            utah_exclude_low=True, 
-                           intan_high_thresh=4.5e6):
+                           intan_high_thresh=4.5e6,
+                           utah_port="A"):
     """
     Looks for 'Impedances' folder in session_loc and parses standard files.
     
@@ -133,6 +152,7 @@ def get_session_impedances(session_loc,
         utah_high_thresh (float): Max impedance for Utah (kOhm).
         utah_exclude_low (bool): Whether to exclude Utah channels <= 15 kOhm.
         intan_high_thresh (float): Max impedance for Intan (Ohm).
+        utah_port (str): Utah headstage port ('A' or 'B'). Default 'A'.
         
     Returns:
         dict: {'utah': set(bad_ids), 'nprw': set(bad_ids)}
@@ -150,10 +170,10 @@ def get_session_impedances(session_loc,
         # Sometimes folder might be named differently? Assuming standard "Impedances"
         return bad_map
         
-    utah_imp_file = imp_dir / "Utah_imp_start_PortA"
+    utah_imp_file = _find_utah_imp_file(imp_dir, port=utah_port)
     intan_imp_file = imp_dir / "Intan_imp_start.csv"
     
-    if utah_imp_file.exists():
+    if utah_imp_file is not None and utah_imp_file.exists():
         bad_map['utah'] = _get_bad_channels_utah(utah_imp_file, 
                                                 high_threshold=utah_high_thresh, 
                                                 exclude_low_imp=utah_exclude_low)

@@ -47,6 +47,7 @@ from .python.functions.utils import (
     intan_samples_to_br_ms,
     intan_samples_to_br_samples,
     intan_ms_to_br_ms,
+    get_ua_spikesorting_paths,
 )
 # artifact correction
 from .python.functions.artifact_correction import (
@@ -72,6 +73,8 @@ from .python.functions.br_preproc import (
     get_region_grid,
     get_region_from_group_name,
     build_elec_to_data_idx,
+    build_ua_array_probe,
+    preprocess_ua_session_ns6,
 )
 
 # RSA
@@ -194,6 +197,9 @@ __all__ = [
     "get_region_grid",
     "get_region_from_group_name",
     "build_elec_to_data_idx",
+    "build_ua_array_probe",
+    "preprocess_ua_session_ns6",
+    "get_ua_spikesorting_paths",
     
     "stim_npz_path_from_br_idx",
     
