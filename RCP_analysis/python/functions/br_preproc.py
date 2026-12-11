@@ -407,14 +407,28 @@ def load_UA_mapping_from_excel(
 
     return mapped_nsp
 
-def load_electrode_mapping(csv_path: Path):
+def load_electrode_mapping(csv_path: Path, return_table: bool = False):
     """
     Load electrode mapping from CSV.
     Returns:
-        nsp_to_elec: {nsp_id: electrode_id} mapping.
-        region_grids: {region: 8x8_array} of electrode IDs.
-        elec_to_region: {electrode_id: region} mapping.
+        When return_table=False (default):
+            nsp_to_elec: {nsp_id: electrode_id} mapping.
+            region_grids: {region: 8x8_array} of electrode IDs.
+            elec_to_region: {electrode_id: region} mapping.
+        When return_table=True:
+            Normalized pandas DataFrame with Array, Port, GridRow, GridCol,
+            ElectrodeID, NSP_ID, and channel_id ('UAe###_NSP###').
     """
+    csv_path = Path(csv_path)
+    if return_table:
+        df = pd.read_csv(csv_path)
+        df["Array"] = df["Array"].astype(str).str.strip()
+        df["Port"] = df["Port"].astype(str).str.upper().apply(lambda s: "A" if "A" in s else ("B" if "B" in s else s.strip()))
+        for col in ("GridRow", "GridCol", "ElectrodeID", "NSP_ID"):
+            df[col] = df[col].astype(int)
+        df["channel_id"] = [f"UAe{e:03d}_NSP{n:03d}" for e, n in zip(df["ElectrodeID"], df["NSP_ID"])]
+        return df
+
     nsp_to_elec = {}
     region_grids = {}
     elec_to_region = {}
@@ -499,8 +513,321 @@ def build_elec_to_data_idx(ua_ids_1based, nsp_to_elec, ua_port='A'):
     
     return elec_to_idx
 
+
+def build_ua_array_probe(
+    repo_root: Path,
+    monkey: str,
+    array_name: str,
+    channel_ids_present: list[str] | np.ndarray | None = None,
+    port: str | None = None,
+    pitch_um: float = 400.0,
+):
+    """
+    Build a 2D ProbeInterface Probe for one 8x8 Utah array (SMA, PMd, M1i, or M1s)
+    ordered to match `channel_ids_present` (or filtered by `port` if given).
+
+    Returns
+    -------
+    probe : probeinterface.Probe
+    ordered_channel_ids : list[str]
+        Channel IDs ('UAe###_NSP###') in exact probe contact order.
+    chan_meta : dict[str, dict]
+        Mapping channel_id -> {electrode_id, nsp_id, port, array, row, col, x_um, y_um}.
+    """
+    from probeinterface import Probe
+
+    cfg_dir = Path(repo_root) / "config"
+    m_str = str(monkey).strip()
+    csv_path = next(
+        (p for p in (cfg_dir / f"electrode_port_mapping_{m_str}.csv", cfg_dir / f"electrode_port_mapping_{m_str.capitalize()}.csv") if p.exists()),
+        None,
+    )
+    if csv_path is None:
+        raise FileNotFoundError(f"Utah electrode mapping CSV not found for monkey={monkey!r} in {cfg_dir}")
+
+    df = load_electrode_mapping(csv_path, return_table=True)
+    arr_df = df[df["Array"].str.lower() == str(array_name).strip().lower()].copy()
+    if arr_df.empty:
+        raise ValueError(f"Array {array_name!r} not found in electrode mapping for monkey={monkey!r}")
+
+    if port is not None and str(port).strip().upper() in ("A", "B"):
+        arr_df = arr_df[arr_df["Port"] == str(port).strip().upper()].copy()
+
+    row_by_chid = {r["channel_id"]: r for _, r in arr_df.iterrows()}
+
+    if channel_ids_present is not None:
+        selected_rows = [row_by_chid[str(c)] for c in channel_ids_present if str(c) in row_by_chid]
+    else:
+        arr_df = arr_df.sort_values(["GridRow", "GridCol", "ElectrodeID"])
+        selected_rows = [r for _, r in arr_df.iterrows()]
+
+    if not selected_rows:
+        raise ValueError(
+            f"No channels matched array={array_name!r}, port={port!r} in provided channel_ids."
+        )
+
+    ordered_ids: list[str] = []
+    positions = []
+    contact_ids = []
+    chan_meta: dict[str, dict[str, Any]] = {}
+
+    for r in selected_rows:
+        ch_id = str(r["channel_id"])
+        elec_id = int(r["ElectrodeID"])
+        nsp_id = int(r["NSP_ID"])
+        g_row = int(r["GridRow"])
+        g_col = int(r["GridCol"])
+        x_um = float(g_col * pitch_um)
+        y_um = float(g_row * pitch_um)
+
+        ordered_ids.append(ch_id)
+        positions.append([x_um, y_um])
+        contact_ids.append(str(elec_id))
+        chan_meta[ch_id] = {
+            "electrode_id": elec_id,
+            "nsp_id": nsp_id,
+            "port": str(r["Port"]),
+            "array": str(r["Array"]),
+            "row": g_row,
+            "col": g_col,
+            "x_um": x_um,
+            "y_um": y_um,
+        }
+
+    probe = Probe(ndim=2, si_units="um")
+    probe.set_contacts(
+        positions=np.asarray(positions, dtype=float),
+        shapes="circle",
+        shape_params={"radius": 10.0},
+    )
+    probe.set_contact_ids(contact_ids)
+    probe.set_device_channel_indices(np.arange(len(ordered_ids), dtype=int))
+    return probe, ordered_ids, chan_meta
+
+
+def preprocess_ua_session_ns6(
+    sess: Path,
+    br_idx: int,
+    ua_map: np.ndarray,
+    metadata_csv: Path,
+    shift_csv: Path,
+    nprw_aux_data: Path,
+    ua_ckpt_out: Path,
+    repo_root: Path,
+    monkey: str,
+    params_obj: Any,
+    overwrite: bool = False,
+):
+    """
+    Load cached pp__<sess.name>__NS6 or run exact lag-calibrated region-wise IPCA
+    artifact removal and 300 Hz high-pass filtering matching UA_BR_analysis_ssmf.py.
+    """
+    import gc
+    import spikeinterface as si
+    import spikeinterface.preprocessing as spre
+    from .artifact_correction import IPCA_Artifact_Correction, Template, PerChannelIPCACorrectedRecording
+    from .utils import (
+        stim_npz_path_from_br_idx,
+        load_stim_detection,
+        get_metadata_mapping,
+        intan_samples_to_br_samples,
+    )
+
+    out_dir = Path(ua_ckpt_out) / f"pp__{sess.name}__NS6"
+    raw_port = str((get_metadata_mapping(metadata_csv, "BR_File", "UA_port") or {}).get(br_idx, "A")).strip().upper()
+    ua_port = "B" if "B" in raw_port else "A"
+
+    if out_dir.exists() and not overwrite:
+        try:
+            rec_pp = si.load(out_dir)
+            print(f"[UA preproc] Loaded cached artifact-corrected NS6 -> {out_dir}")
+            return rec_pp, ua_port
+        except Exception as e:
+            print(f"[UA preproc] Warning: cached {out_dir} could not be loaded ({e}); recomputing...")
+
+    rec_ns6 = se.read_blackrock(sess, stream_name="nsx6", all_annotations=True)
+    rec_ns6, _, ua_elec, ua_nsp, ua_region, ua_region_names, ua_port = apply_ua_mapping_with_regions(
+        rec_ns6, ua_map, br_idx, metadata_csv, monkey=monkey
+    )
+
+    fs_ua = float(rec_ns6.get_sampling_frequency())
+    highpass_hz = float(getattr(params_obj, "highpass_hz", 300.0))
+
+    ipca_params = getattr(params_obj, "IPCA_Params", {}) or {}
+    use_ipca = bool(ipca_params.get("use_ipca", True))
+    ipca_rank = int(ipca_params.get("rank", 10))
+    ipca_win_ms = tuple(ipca_params.get("pulse_window_ms", ipca_params.get("pulse_windows_ms", (-0.4, 0.3))))
+
+    ua_rate_cfg = getattr(params_obj, "UA_rate_est", {}) or {}
+    artrmv_ms_before = float(ua_rate_cfg.get("remove_ms_before", 0.0))
+    artrmv_tail_ms = float(ua_rate_cfg.get("remove_tail_ms_after", 0.0))
+    ppm_correction = float((getattr(params_obj, "preprocessing", {}) or {}).get("ppm_correction", -13.951))
+
+    block_bounds = np.empty((0, 2), dtype=int)
+    br2fs_intan = {}
+    br2shift_samp_intan = {}
+
+    if br_idx is not None:
+        stim_npz_path, _ = stim_npz_path_from_br_idx(br_idx, metadata_csv, nprw_aux_data)
+        br2fs_intan = get_metadata_mapping(shift_csv, "br_idx", "fs_intan") or {}
+        br2shift_samp_intan = get_metadata_mapping(shift_csv, "br_idx", "shift_sample") or {}
+        if stim_npz_path and Path(stim_npz_path).exists():
+            stim = load_stim_detection(stim_npz_path)
+            block_bounds = np.asarray(stim.get("block_bounds_samples", np.empty((0, 2), dtype=int)))
+
+    starts_ua = np.empty(0, dtype=np.int64)
+    ends_ua = np.empty(0, dtype=np.int64)
+
+    if block_bounds.size and br2shift_samp_intan:
+        fs_intan = float(br2fs_intan.get(br_idx, fs_ua))
+        shift_raw = br2shift_samp_intan.get(br_idx, None)
+        if shift_raw is not None and not (isinstance(shift_raw, str) and shift_raw.strip() == ""):
+            shift_samp_intan = float(shift_raw)
+            starts_intan = block_bounds[:, 0].astype(np.int64)
+            ends_intan = block_bounds[:, 1].astype(np.int64)
+
+            starts_ua = intan_samples_to_br_samples(starts_intan, shift_samp_intan, fs_intan, fs_ua, ppm_correction)
+            ends_ua = intan_samples_to_br_samples(ends_intan, shift_samp_intan, fs_intan, fs_ua, ppm_correction)
+
+            n_total = rec_ns6.get_num_samples()
+            ends_ua = np.minimum(ends_ua, n_total)
+            valid = (ends_ua > starts_ua) & (starts_ua >= 0) & (ends_ua <= n_total)
+            starts_ua = starts_ua[valid]
+            ends_ua = ends_ua[valid]
+            starts_intan = starts_intan[valid]
+            ends_intan = ends_intan[valid]
+
+    rec_corr_mem = None
+    if starts_ua.size:
+        if use_ipca:
+            stim_freq_meta = float(get_metadata_mapping(metadata_csv, "BR_File", "Stim_Frequency_Hz").get(br_idx, 400.0))
+            if np.isnan(stim_freq_meta):
+                stim_freq_meta = 400.0
+            pulse_interval_ms = 1000.0 / stim_freq_meta
+            mw_start = int(ipca_win_ms[0] / 1000.0 * fs_ua)
+            mw_end = int(ipca_win_ms[1] / 1000.0 * fs_ua)
+            micro_n_time = mw_end - mw_start
+
+            lag_csv = Path(repo_root) / "config" / "channel_lag_calibration" / f"channel_lags_port{ua_port}.csv"
+            if not lag_csv.exists():
+                print(f"[UA preproc] Lag calibration not found: {lag_csv}; applying highpass only.")
+                rec_artif_removed = spre.highpass_filter(rec_ns6, freq_min=highpass_hz)
+            else:
+                channel_lags_by_name = {}
+                channel_lags_by_electrode = {}
+                with open(lag_csv, "r", newline="") as f:
+                    for row in csv.DictReader(f):
+                        ch_name = row["channel_id"]
+                        elec_id = int(row["electrode"]) if row.get("electrode") else None
+                        if row.get("lag_samples") and row["lag_samples"].strip():
+                            lag_samp = int(row["lag_samples"])
+                        elif row.get("lag_ms"):
+                            lag_samp = int(round(float(row["lag_ms"]) / 1000.0 * fs_ua))
+                        else:
+                            continue
+                        channel_lags_by_name[ch_name] = lag_samp
+                        if elec_id is not None and elec_id > 0:
+                            channel_lags_by_electrode[elec_id] = lag_samp
+
+                CLOCK_DRIFT_FACTOR = 1.0133
+                interval_ua_samples = (pulse_interval_ms / 1000.0 * fs_ua) * CLOCK_DRIFT_FACTOR
+                all_ua_pulse_times = []
+                for st_intan, en_intan in zip(starts_intan, ends_intan):
+                    anchor_ua = intan_samples_to_br_samples(st_intan, shift_samp_intan, fs_intan, fs_ua, ppm_correction)
+                    en_ua = intan_samples_to_br_samples(en_intan, shift_samp_intan, fs_intan, fs_ua, ppm_correction)
+                    stim_dur_ms = (en_ua - anchor_ua) / fs_ua * 1000.0
+                    num_pulses = int(np.floor(stim_dur_ms / pulse_interval_ms)) + 1
+                    all_ua_pulse_times.extend(anchor_ua + np.arange(num_pulses) * interval_ua_samples)
+
+                intan_pulses_base_ua = np.round(all_ua_pulse_times).astype(np.int64)
+                n_channels = rec_ns6.get_num_channels()
+                channel_ids = rec_ns6.get_channel_ids()
+                available_lags = list(channel_lags_by_name.values())
+                fallback_lag = int(np.median(available_lags)) if available_lags else 17
+                n_total = rec_ns6.get_num_samples()
+
+                intan_pulses_per_channel = {}
+                for ch_idx, ch_name in enumerate(channel_ids):
+                    if ch_name in channel_lags_by_name:
+                        lag = channel_lags_by_name[ch_name]
+                    else:
+                        elec_id = int(ua_elec[ch_idx]) if ch_idx < len(ua_elec) else None
+                        lag = channel_lags_by_electrode[elec_id] if (elec_id and elec_id > 0 and elec_id in channel_lags_by_electrode) else fallback_lag
+                    pts = intan_pulses_base_ua + lag
+                    intan_pulses_per_channel[ch_idx] = pts[(pts >= 0) & (pts < n_total)]
+
+                n_pulses = max((len(t) for t in intan_pulses_per_channel.values()), default=0)
+                if n_pulses == 0:
+                    rec_artif_removed = spre.highpass_filter(rec_ns6, freq_min=highpass_hz)
+                else:
+                    micro_signal_list = []
+                    micro_map_per_channel = {ch_idx: [] for ch_idx in range(n_channels)}
+                    for pulse_idx in range(n_pulses):
+                        pulse_data = np.zeros((micro_n_time, n_channels), dtype=np.float32)
+                        for ch_idx, ch_name in enumerate(channel_ids):
+                            ch_pulses = intan_pulses_per_channel[ch_idx]
+                            if pulse_idx >= len(ch_pulses):
+                                continue
+                            center = ch_pulses[pulse_idx]
+                            p_start, p_end = center + mw_start, center + mw_end
+                            if p_start >= 0 and p_end <= n_total:
+                                pulse_data[:, ch_idx] = rec_ns6.get_traces(
+                                    start_frame=p_start, end_frame=p_end, channel_ids=[ch_name], return_in_uV=False
+                                ).flatten()
+                            micro_map_per_channel[ch_idx].append((p_start, p_end))
+                        micro_signal_list.append(pulse_data)
+
+                    micro_signal_array = np.stack(micro_signal_list)
+                    micro_corrected = micro_signal_array.copy()
+                    corrector = IPCA_Artifact_Correction(rank=ipca_rank)
+                    valid_idx = np.where(ua_elec > 0)[0]
+                    region_to_idxs: dict[str, list[int]] = {}
+                    for valid_ch_idx in valid_idx:
+                        reg_idx = int(ua_region[valid_ch_idx])
+                        reg_name = ua_region_names[reg_idx] if reg_idx >= 0 else "Unknown"
+                        region_to_idxs.setdefault(reg_name, []).append(valid_ch_idx)
+
+                    n_time = micro_signal_array.shape[1]
+                    for _, idxs in region_to_idxs.items():
+                        if not idxs:
+                            continue
+                        reg_signal = micro_signal_array[:, :, idxs]
+                        pooled_signal = np.transpose(reg_signal, (0, 2, 1)).reshape(-1, n_time)
+                        reg_template = Template()
+                        _, reg_template = corrector.ipca_template_per_channel(pooled_signal, reg_template)
+                        for ch_idx in idxs:
+                            micro_corrected[:, :, ch_idx] = corrector.apply_template(
+                                micro_signal_array[:, :, ch_idx].copy(), reg_template
+                            )
+
+                    rec_corr_mem = PerChannelIPCACorrectedRecording(rec_ns6, micro_map_per_channel, micro_corrected)
+                    rec_artif_removed = spre.highpass_filter(rec_corr_mem, freq_min=highpass_hz)
+                    del micro_signal_array, micro_corrected
+                    gc.collect()
+        else:
+            rec_hp = spre.highpass_filter(rec_ns6, freq_min=highpass_hz)
+            dur_ms = (ends_ua - starts_ua) * 1000.0 / fs_ua
+            ms_after = float(dur_ms.max() + artrmv_tail_ms)
+            rec_artif_removed = spre.remove_artifacts(
+                rec_hp, list_triggers=starts_ua.tolist(), ms_before=artrmv_ms_before, ms_after=ms_after, mode="zeros"
+            )
+    else:
+        rec_artif_removed = spre.highpass_filter(rec_ns6, freq_min=highpass_hz)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    skip_multiproc = use_ipca and block_bounds.size > 0
+    if skip_multiproc:
+        rec_pp = rec_artif_removed.save(folder=out_dir, overwrite=True, n_jobs=1, progress_bar=False)
+    else:
+        rec_pp = rec_artif_removed.save(folder=out_dir, overwrite=True, progress_bar=False)
+    print(f"[UA preproc] [{sess.name}] saved artifact-corrected NS6 -> {out_dir}")
+    del rec_corr_mem
+    gc.collect()
+    return rec_pp, ua_port
+
+
 __all__ = [
     "list_br_sessions", "ua_excel_path", "extract_br_aux_streams_npz", "apply_ua_mapping_with_regions", 
     "load_UA_mapping_from_excel", "load_electrode_mapping", "get_region_from_group_name", 
-    "get_region_grid", "build_elec_to_data_idx"
+    "get_region_grid", "build_elec_to_data_idx", "build_ua_array_probe", "preprocess_ua_session_ns6",
 ]

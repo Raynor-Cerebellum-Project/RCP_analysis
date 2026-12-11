@@ -13,7 +13,7 @@ Key Visualizations Generated:
      - Separate side-by-side columns for Target A (Left Reach) and Target B (Right Reach)
      - 4 Staggered Subplots per column (NO confusing dual-axis overlays!):
        * Row 1: Middle Finger Hand Forward Position (Normalized 0 to 1)
-       * Row 2: Middle Finger Hand Speed (cm/s)
+       * Row 2: Middle Finger 3D Tangential Speed (cm/s, Mean ± SEM)
        * Row 3: Spike Raster (Individual Reaching Trials, NO blank rows!)
        * Row 4: Instantaneous Firing Rate PSTH (Mean ± SEM in Hz with peak marked)
      - Individual per-target dedicated figures (target_A/ and target_B/) plus unified comparison.
@@ -41,7 +41,7 @@ import argparse
 import tempfile
 import shutil
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, List, Tuple, Optional, Any, Sequence
 
 # Ensure matplotlib cache directory is writable in sandbox / headless environments
 os.environ.setdefault("MPLCONFIGDIR", tempfile.gettempdir())
@@ -53,10 +53,17 @@ from scipy import stats
 import matplotlib
 matplotlib.use("Agg")
 matplotlib.rcParams["svg.fonttype"] = "none"
+matplotlib.rcParams["axes.grid"] = False
+matplotlib.rcParams["axes.spines.top"] = False
+matplotlib.rcParams["axes.spines.right"] = False
 import matplotlib.pyplot as plt
 import matplotlib.gridspec as gridspec
 import matplotlib.patches as mpatches
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
+from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
+from mpl_toolkits.mplot3d.art3d import Line3DCollection
 
 # -----------------------------------------------------------------------------
 # VELES / RCP_analysis CONFIG INTEGRATION
@@ -74,6 +81,14 @@ try:
     import spikeinterface as si
 except Exception:
     si = None
+
+try:
+    import analysis_scripts.plot_3d_kinematics as p3d
+except Exception:
+    try:
+        import plot_3d_kinematics as p3d
+    except Exception:
+        p3d = None
 
 try:
     import RCP_analysis.python.functions.config_loading as cfg
@@ -107,16 +122,21 @@ if loc_env:
     PERI_ROOT = OUT_BASE / "checkpoints" / "PeriStim"
 
 # Respect PROCESS_ONLY from environment or params.yaml if available
-PROCESS_ONLY_ENV = os.environ.get("RCP_PROCESS_ONLY")
-if PROCESS_ONLY_ENV:
-    try:
-        PROCESS_ONLY = json.loads(PROCESS_ONLY_ENV)
-    except Exception:
-        PROCESS_ONLY = [int(x.strip()) for x in PROCESS_ONLY_ENV.split(",") if x.strip().isdigit()]
-elif PARAMS and hasattr(PARAMS, "preprocessing") and PARAMS.preprocessing.get("process_only"):
-    PROCESS_ONLY = PARAMS.preprocessing.get("process_only")
-else:
-    PROCESS_ONLY = []
+try:
+    from RCP_analysis.python.functions.utils import resolve_process_only, get_spikesorting_paths
+    PROCESS_ONLY = resolve_process_only(params_obj=PARAMS) or []
+except Exception:
+    PROCESS_ONLY_ENV = os.environ.get("RCP_PROCESS_ONLY")
+    if PROCESS_ONLY_ENV:
+        try:
+            PROCESS_ONLY = json.loads(PROCESS_ONLY_ENV)
+        except Exception:
+            PROCESS_ONLY = [int(x.strip()) for x in PROCESS_ONLY_ENV.split(",") if x.strip().isdigit()]
+    elif PARAMS and hasattr(PARAMS, "preprocessing") and PARAMS.preprocessing.get("process_only"):
+        PROCESS_ONLY = PARAMS.preprocessing.get("process_only")
+    else:
+        PROCESS_ONLY = []
+
 
 
 # =============================================================================
@@ -126,11 +146,26 @@ WIN_PLOT_MS   = (-500.0, 500.0)
 BIN_PSTH_MS   = 10.0   # Bin width in ms for PSTHs
 SIGMA_PSTH_MS = 25.0   # Gaussian kernel std in ms
 
-# Pre-reach baseline window used for firing rate estimation (matching plot_firing_rates.py)
+# Pre-reach baseline / non-reaching window (excluding reach preparation, -800 to -650 ms)
+NON_REACH_WIN_MS = (-800.0, -650.0)
+
+# Pre-reach rest baseline window used for firing rate estimation (matching plot_firing_rates.py)
 BASELINE_WIN_MS = (-800.0, -650.0)
 
-# Reach execution window (centered around IR beam crossing and forward reach)
-REACH_WIN_MS = (-50.0, 350.0)
+# Reach execution window start (-200 ms relative to IR crossing t = 0 ms)
+REACH_START_MS = -200.0
+
+# Modulation Index threshold for classifying Reach-Modulated units (MI > 0.1)
+REACH_MODULATION_THRESHOLD = 0.10
+
+# Reach execution window fallback (centered around IR beam crossing and forward reach)
+REACH_WIN_MS = (-200.0, 350.0)
+
+# Population firing rate heatmap display mode (change this variable to switch modes):
+#   "normalized_fr" : Min-max normalized firing rate [0, 1] per unit (GnBu colormap)
+#   "z_score"       : Modulated z-score (std) relative to mean (RdBu_r colormap)
+#   "delta_fr"      : Baseline-subtracted Δ firing rate in Hz (RdBu_r colormap)
+HEATMAP_METRIC_MODE = "normalized_fr"
 
 # Colors for reach directions
 COLORS = {
@@ -224,6 +259,8 @@ class IntAReachingDataset:
         monkey: str = "Nike",
         stim_dur_ms: float = 0.0,
         blank_win_ms: Optional[Tuple[float, float]] = None,
+        unit_waveforms: Optional[Dict[int, Dict[str, Any]]] = None,
+        region_label: str = "IntA",
     ):
         self.t_beh_ms = t_beh_ms
         self.kinematics = kinematics
@@ -239,6 +276,8 @@ class IntAReachingDataset:
         self.monkey = monkey
         self.stim_dur_ms = stim_dur_ms
         self.blank_win_ms = blank_win_ms
+        self.unit_waveforms = unit_waveforms if unit_waveforms is not None else {}
+        self.region_label = region_label
 
     def get_br_condition_tag(self) -> str:
         """Return standardized condition tag for filenames and directories (e.g. 'BR_018', 'all_controls')."""
@@ -253,40 +292,497 @@ class IntAReachingDataset:
             return "all_controls"
         return "condition"
 
+    def get_landmarks(self, target: Optional[str] = None) -> Tuple[float, float, float, float]:
+        """
+        Return (median_t_peak_accel, median_t_peak_speed, median_t_peak_decel, median_t_endpoint)
+        specifically for the given target ('A' or 'B'), or global median if target is None or not found.
+        """
+        if target is not None and "target_landmarks" in self.kinematics:
+            tgt_clean = str(target).upper().replace("TARGET_", "").replace("TARGET", "").strip()
+            if tgt_clean in self.kinematics["target_landmarks"]:
+                tl = self.kinematics["target_landmarks"][tgt_clean]
+                return (
+                    float(tl.get("median_t_peak_accel", 60.0)),
+                    float(tl.get("median_t_peak_speed", 120.0)),
+                    float(tl.get("median_t_peak_decel", 220.0)),
+                    float(tl.get("median_t_endpoint", 350.0)),
+                )
+
+        return (
+            float(self.kinematics.get("median_t_peak_accel", 60.0)),
+            float(self.kinematics.get("median_t_peak_speed", 120.0)),
+            float(self.kinematics.get("median_t_peak_decel", 220.0)),
+            float(self.kinematics.get("median_t_endpoint", 350.0)),
+        )
+
+    def get_reach_start(self, target: Optional[str] = None) -> float:
+        """Return condition- and target-specific reach onset latency (ms), defaulting to REACH_START_MS."""
+        if target is not None and "target_landmarks" in self.kinematics:
+            tgt_clean = str(target).upper().replace("TARGET_", "").replace("TARGET", "").strip()
+            if tgt_clean in self.kinematics["target_landmarks"]:
+                return float(self.kinematics["target_landmarks"][tgt_clean].get("median_t_reach_start", REACH_START_MS))
+        return float(self.kinematics.get("median_t_reach_start", REACH_START_MS))
+
+    def get_landmarks_for_trials(
+        self,
+        tr_indices: Sequence[int],
+        target_fallback: Optional[str] = None,
+    ) -> Tuple[float, float, float, float]:
+        """
+        Compute (median_t_peak_accel, median_t_peak_speed, median_t_peak_decel, median_t_endpoint)
+        specifically for the specified subset of trials.
+        """
+        t_acc = self.kinematics.get("t_peak_accel_all")
+        t_spd = self.kinematics.get("t_peak_speed_all")
+        t_dec = self.kinematics.get("t_peak_decel_all")
+        t_end = self.kinematics.get("t_endpoint_all")
+
+        if t_acc is not None and t_spd is not None and t_dec is not None and t_end is not None:
+            idx = np.asarray(tr_indices, int)
+            idx = idx[(idx >= 0) & (idx < len(t_acc))]
+            if len(idx) > 0:
+                acc_val = float(np.nanmedian(t_acc[idx])) if np.any(np.isfinite(t_acc[idx])) else 60.0
+                spd_val = float(np.nanmedian(t_spd[idx])) if np.any(np.isfinite(t_spd[idx])) else 120.0
+                dec_val = float(np.nanmedian(t_dec[idx])) if np.any(np.isfinite(t_dec[idx])) else 220.0
+                end_val = float(np.nanmedian(t_end[idx])) if np.any(np.isfinite(t_end[idx])) else 350.0
+                return acc_val, spd_val, dec_val, end_val
+
+        return self.get_landmarks(target_fallback)
+
+
+_KINEMATICS_CACHE: Dict[Tuple[str, int], Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]] = {}
+_KINEMATICS_XYZ_CACHE: Dict[Tuple[str, int, str], Optional[np.ndarray]] = {}
+
+
+# =============================================================================
+# 2B. SORTINGANALYZER WAVEFORM & ELECTROPHYSIOLOGY EXTRACTOR
+# =============================================================================
+class UnitEphysExtractor:
+    """
+    Lazy, cached extractor for per-unit waveforms, multi-channel spatial probe footprints,
+    quality metrics, and full-session ISI distributions from SpikeInterface SortingAnalyzer.
+    """
+
+    def __init__(
+        self,
+        sess_dir: Optional[Path] = None,
+        cond_tag: str = "all",
+        concat_candidates_override: Optional[List[Path]] = None,
+    ):
+        self.sess_dir = sess_dir
+        self.cond_tag = cond_tag
+        self.concat_candidates_override = concat_candidates_override
+        self.analyzer = None
+        self.analyzer_dir: Optional[Path] = None
+        self._cache: Dict[int, Dict[str, Any]] = {}
+        self._init_done = False
+
+    def _find_and_load_analyzer(self) -> None:
+        if self._init_done:
+            return
+        self._init_done = True
+        if si is None or self.sess_dir is None:
+            return
+
+        if self.concat_candidates_override is not None:
+            concat_candidates = list(self.concat_candidates_override)
+        else:
+            spk_sort_root = Path(self.sess_dir) / "results" / "checkpoints" / "spikesorting"
+            if not spk_sort_root.exists():
+                return
+
+            concat_candidates = []
+            if self.cond_tag and self.cond_tag != "all":
+                concat_candidates.append(spk_sort_root / f"NPRW_concat_blanking_{self.cond_tag}")
+            concat_candidates.append(spk_sort_root / "NPRW_concat_blanking")
+
+        analyzer_names = ["analyzer_manual", "analyzer_pre_slay", "analyzer_qm_filtered", "analyzer_SLAy"]
+        for c_dir in concat_candidates:
+            if not c_dir.exists():
+                continue
+            for a_name in analyzer_names:
+                a_dir = c_dir / a_name
+                if a_dir.exists():
+                    try:
+                        self.analyzer = si.load_sorting_analyzer(a_dir)
+                        self.analyzer_dir = a_dir
+                        print(f"[IntA Analysis] Loaded SortingAnalyzer for waveforms from: {a_dir.parent.name}/{a_dir.name}")
+                        return
+                    except Exception as e:
+                        print(f"[IntA Analysis] Note: Could not load SortingAnalyzer at {a_dir}: {e}")
+
+    def get_unit_ephys(self, uid: int) -> Optional[Dict[str, Any]]:
+        if uid in self._cache:
+            return self._cache[uid]
+        self._find_and_load_analyzer()
+        if self.analyzer is None:
+            return None
+
+        an = self.analyzer
+        # Match unit ID (handle int vs numpy scalar)
+        uid_match = None
+        for u in an.unit_ids:
+            try:
+                if int(u) == int(uid):
+                    uid_match = u
+                    break
+            except Exception:
+                if u == uid:
+                    uid_match = u
+                    break
+        if uid_match is None:
+            return None
+
+        info: Dict[str, Any] = {"unit_id": int(uid)}
+        fs_hz = float(an.sampling_frequency)
+        info["fs_hz"] = fs_hz
+
+        # Channel geometry
+        try:
+            all_locs = np.asarray(an.get_channel_locations(), float)
+        except Exception:
+            all_locs = None
+        all_ch_ids = np.asarray(an.channel_ids)
+
+        # Sparse channel indices for this unit
+        if hasattr(an, "is_sparse") and an.is_sparse() and an.sparsity is not None:
+            ch_indices = np.asarray(an.sparsity.unit_id_to_channel_indices[uid_match], int)
+        else:
+            ch_indices = np.arange(len(all_ch_ids), dtype=int)
+
+        # Extract templates (average & std) and optional raw sample waveforms
+        wf_ext = an.get_extension("waveforms") if an.has_extension("waveforms") else None
+        tpl_ext = an.get_extension("templates") if an.has_extension("templates") else None
+
+        mean_tpl = None  # (n_samples, n_ch_u)
+        std_tpl = None
+        raw_wf = None    # (n_spikes, n_samples, n_ch_u)
+
+        if tpl_ext is not None:
+            try:
+                mean_tpl = np.asarray(tpl_ext.get_unit_template(uid_match, operator="average"), float)
+            except Exception:
+                mean_tpl = None
+            try:
+                std_tpl = np.asarray(tpl_ext.get_unit_template(uid_match, operator="std"), float)
+            except Exception:
+                std_tpl = None
+
+        if wf_ext is not None:
+            try:
+                wf_u = np.asarray(wf_ext.get_waveforms_one_unit(uid_match, force_dense=False), float)
+                if wf_u.ndim == 3 and wf_u.shape[0] > 0:
+                    if mean_tpl is None:
+                        mean_tpl = np.nanmean(wf_u, axis=0)
+                    if std_tpl is None:
+                        std_tpl = np.nanstd(wf_u, axis=0)
+                    raw_wf = wf_u
+            except Exception:
+                pass
+
+        if mean_tpl is not None and mean_tpl.ndim == 2 and mean_tpl.shape[1] > 0:
+            # Guard against mismatch if templates are dense while ch_indices are sparse
+            if mean_tpl.shape[1] == len(all_ch_ids) and len(ch_indices) < len(all_ch_ids):
+                mean_u = mean_tpl[:, ch_indices]
+                std_u = std_tpl[:, ch_indices] if (std_tpl is not None and std_tpl.shape[1] == len(all_ch_ids)) else None
+            else:
+                mean_u = mean_tpl
+                std_u = std_tpl
+
+            ptps = np.ptp(mean_u, axis=0)
+            pk_local_idx = int(np.argmax(ptps))
+            pk_global_idx = int(ch_indices[pk_local_idx]) if pk_local_idx < len(ch_indices) else pk_local_idx
+            pk_ch_id = all_ch_ids[pk_global_idx] if pk_global_idx < len(all_ch_ids) else pk_global_idx
+
+            mean_pk = mean_u[:, pk_local_idx]
+            std_pk = std_u[:, pk_local_idx] if std_u is not None else np.zeros_like(mean_pk)
+
+            n_samp = len(mean_pk)
+            trough_idx = int(np.argmax(np.abs(mean_pk)))
+            t_wf_ms = (np.arange(n_samp, dtype=float) - trough_idx) / fs_hz * 1000.0
+
+            # Waveform shape metrics
+            ptp_uv = float(np.ptp(mean_pk))
+            min_idx = int(np.argmin(mean_pk))
+            if min_idx < n_samp - 1:
+                post_peak_idx = min_idx + int(np.argmax(mean_pk[min_idx:]))
+                t2p_ms = float((post_peak_idx - min_idx) / fs_hz * 1000.0)
+            else:
+                t2p_ms = np.nan
+
+            # Sample up to 50 individual spike waveforms on the peak channel
+            wf_samples_pk = None
+            if raw_wf is not None and raw_wf.shape[2] > pk_local_idx:
+                n_keep = min(50, raw_wf.shape[0])
+                step_w = max(1, raw_wf.shape[0] // n_keep)
+                wf_samples_pk = raw_wf[::step_w, :, pk_local_idx][:n_keep]
+
+            # Spatial probe footprint (up to 12 closest sparse channels)
+            footprint: List[Dict[str, Any]] = []
+            if all_locs is not None and len(ch_indices) > 0 and np.max(ch_indices) < len(all_locs):
+                locs_u = all_locs[ch_indices]
+                pk_loc = locs_u[pk_local_idx]
+                dists = np.linalg.norm(locs_u - pk_loc, axis=1)
+                top_order = np.argsort(dists)[: min(12, len(dists))]
+                for loc_i in top_order:
+                    g_idx = int(ch_indices[loc_i])
+                    footprint.append({
+                        "ch_id": all_ch_ids[g_idx] if g_idx < len(all_ch_ids) else g_idx,
+                        "x_um": float(locs_u[loc_i, 0]),
+                        "y_um": float(locs_u[loc_i, 1]),
+                        "mean_wf": mean_u[:, loc_i],
+                        "is_peak": bool(loc_i == pk_local_idx),
+                    })
+
+            info.update({
+                "t_wf_ms": t_wf_ms,
+                "wf_mean_pk": mean_pk,
+                "wf_std_pk": std_pk,
+                "wf_samples_pk": wf_samples_pk,
+                "pk_ch_id": pk_ch_id,
+                "ptp_uv": ptp_uv,
+                "trough_to_peak_ms": t2p_ms,
+                "footprint": footprint,
+            })
+
+        # Full-session ISI distribution from sorting object
+        try:
+            st = np.sort(np.asarray(an.sorting.get_unit_spike_train(uid_match, segment_index=0), dtype=np.int64))
+            if st.size >= 2:
+                isis_ms = np.diff(st) / fs_hz * 1000.0
+                isis_pos = isis_ms[isis_ms > 0]
+                if isis_pos.size > 0:
+                    info["isis_ms"] = isis_pos
+                    info["n_total_spikes"] = int(st.size)
+                    info["isi_viol_pct"] = float(100.0 * np.sum(isis_pos < 2.0) / isis_pos.size)
+                    info["median_isi_ms"] = float(np.median(isis_pos))
+                    mean_isi = float(np.mean(isis_pos))
+                    info["cv_isi"] = float(np.std(isis_pos) / mean_isi) if mean_isi > 0 else np.nan
+                    dur_s = float((st[-1] - st[0]) / fs_hz)
+                    info["session_fr_hz"] = float(st.size / dur_s) if dur_s > 0 else np.nan
+        except Exception:
+            pass
+
+        # Quality metrics (SNR, Firing Rate, RP Violation)
+        if an.has_extension("quality_metrics"):
+            try:
+                qm_df = an.get_extension("quality_metrics").get_data()
+                if uid_match in qm_df.index:
+                    row_q = qm_df.loc[uid_match]
+                    if "snr" in row_q and np.isfinite(row_q["snr"]):
+                        info["snr"] = float(row_q["snr"])
+                    if "firing_rate" in row_q and np.isfinite(row_q["firing_rate"]):
+                        info["qm_fr_hz"] = float(row_q["firing_rate"])
+                    if "rp_violation" in row_q and np.isfinite(row_q["rp_violation"]):
+                        info["rp_violation"] = float(row_q["rp_violation"])
+            except Exception:
+                pass
+
+        self._cache[uid] = info
+        return info
+
+    def populate_dataset(self, dataset: IntAReachingDataset, unit_ids: Sequence[int]) -> None:
+        if dataset is None:
+            return
+        for uid in unit_ids:
+            ep = self.get_unit_ephys(int(uid))
+            if ep is not None:
+                dataset.unit_waveforms[int(uid)] = ep
+
 
 def load_condition_kinematics(
     out_base: Path,
     sess_name: str,
     br_num: int,
+    cand_file: Optional[Path] = None,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     """
-    Load normalized forward distance [0 to 1] and instantaneous speed (cm/s)
-    for the middle finger using Camera 1, identically matching plot_firing_rates.py.
+    Load normalized forward distance [0 to 1] and 3D tangential speed (cm/s)
+    for the middle finger keypoint.
+
+    Attempts 3D DLC kinematics first via plot_3d_kinematics (process_single_trial_3d),
+    providing calibrated, ground-truth physical 3D tangential velocity norm in cm/s:
+        s_3d = sqrt(vx^2 + vy^2 + vz^2)
+    Falls back gracefully to 2D Camera 1 / Camera 0 kinematics if 3D DLC is unavailable.
     """
+    cache_key = (str(sess_name), int(br_num))
+    if cand_file is None and cache_key in _KINEMATICS_CACHE:
+        return _KINEMATICS_CACHE[cache_key]
+
     peri_dir = out_base / "checkpoints" / "PeriStim"
-    if not peri_dir.exists():
+    cands: List[Path] = []
+    if cand_file is not None and cand_file.exists():
+        cands = [cand_file]
+    elif peri_dir.exists():
+        cands = list(peri_dir.rglob(f"*__{sess_name}__BR_{br_num:03d}*.npz"))
+        if not cands:
+            cands = list(peri_dir.rglob(f"*__BR_{br_num:03d}*.npz"))
+        if not cands:
+            peri_sorted_dir = out_base / "checkpoints" / "PeriStim_sorted"
+            if peri_sorted_dir.exists():
+                cands = list(peri_sorted_dir.rglob(f"*__{sess_name}__BR_{br_num:03d}*.npz"))
+                if not cands:
+                    cands = list(peri_sorted_dir.rglob(f"*__BR_{br_num:03d}*.npz"))
+
+    if not cands:
         return None, None, None
 
-    cands = list(peri_dir.rglob(f"*__{sess_name}__BR_{br_num:03d}*.npz"))
-    if not cands:
-        cands = list(peri_dir.rglob(f"*__BR_{br_num:03d}*.npz"))
-    if not cands:
-        return None, None, None
+    # Prefer unsplit condition file first (contains all reaching trials for the BR block)
+    unsplit = [c for c in cands if not c.name.startswith("._") and "_target_" not in c.name.lower()]
+    if unsplit:
+        selected_file = unsplit[0]
+    else:
+        selected_file = next((c for c in cands if not c.name.startswith("._")), None)
 
-    cand_file = None
-    for c in cands:
-        if not c.name.startswith("._"):
-            cand_file = c
-            break
-
-    if cand_file is None:
+    if selected_file is None:
         return None, None, None
 
     try:
-        pdata = np.load(cand_file, allow_pickle=True)
+        pdata = np.load(selected_file, allow_pickle=True)
         t_beh = np.asarray(pdata["beh_rel_t"], float) if "beh_rel_t" in pdata else None
+        event_ms = np.asarray(pdata["event_ms"], float) if "event_ms" in pdata else None
 
-        # Camera 1 is primary (side/top view tracking), fallback to Cam 0
+        # ---------------------------------------------------------------------
+        # 1. ATTEMPT 3D DLC KINEMATICS VIA plot_3d_kinematics
+        # ---------------------------------------------------------------------
+        if p3d is not None and event_ms is not None and len(event_ms) > 0:
+            try:
+                sess_dir = None
+                if hasattr(p3d, "resolve_session_dir"):
+                    try:
+                        sess_dir = p3d.resolve_session_dir(sess_name, peri_dir)
+                    except Exception:
+                        sess_dir = None
+                if sess_dir is None:
+                    if SESSION_LOC and Path(SESSION_LOC).exists():
+                        sess_dir = Path(SESSION_LOC)
+                    elif out_base and out_base.parent.exists():
+                        sess_dir = out_base.parent
+
+                dlc_3d_dir = None
+                if sess_dir is not None:
+                    for sub in ["DLC_3D_new", "DLC_3D"]:
+                        cand_d = sess_dir / "Video" / sub
+                        if cand_d.exists():
+                            dlc_3d_dir = cand_d
+                            break
+                        cand_d2 = sess_dir / sub
+                        if cand_d2.exists():
+                            dlc_3d_dir = cand_d2
+                            break
+
+                if dlc_3d_dir is None and out_base is not None:
+                    for sub in ["DLC_3D_new", "DLC_3D"]:
+                        cand_d = out_base.parent / "Video" / sub
+                        if cand_d.exists():
+                            dlc_3d_dir = cand_d
+                            break
+
+                if dlc_3d_dir is not None and dlc_3d_dir.exists():
+                    vid_idx = br_num
+                    if hasattr(p3d, "resolve_video_index_for_br"):
+                        try:
+                            vid_idx = p3d.resolve_video_index_for_br(br_num, metadata_csv=METADATA_CSV, peri_meta=pdata)
+                        except Exception:
+                            vid_idx = br_num
+
+                    dlc_csv_path = None
+                    if hasattr(p3d, "find_3d_dlc_csv"):
+                        try:
+                            dlc_csv_path = p3d.find_3d_dlc_csv(dlc_3d_dir, sess_name, vid_idx, br_num)
+                        except Exception:
+                            dlc_csv_path = None
+
+                    if dlc_csv_path is not None and dlc_csv_path.exists():
+                        df_dlc, bodyparts = p3d.load_dlc_3d_file(dlc_csv_path)
+                        if df_dlc is not None:
+                            frame_t_ms = None
+                            if hasattr(p3d, "load_frame_timeline_ms"):
+                                try:
+                                    frame_t_ms = p3d.load_frame_timeline_ms(
+                                        br_idx=br_num,
+                                        vid_idx=vid_idx,
+                                        session=sess_name,
+                                        aligned_ckpt_root=out_base / "checkpoints" / "Aligned",
+                                        behv_ckpt_root=out_base / "checkpoints" / "Behavior",
+                                    )
+                                except Exception:
+                                    frame_t_ms = None
+
+                            if frame_t_ms is None:
+                                frame_t_ms = np.arange(len(df_dlc)) * 10.0
+
+                            if t_beh is None:
+                                t_beh = np.arange(-800.0, 801.0, 10.0)
+
+                            pre_ms = float(t_beh[0])
+                            post_ms = float(t_beh[-1])
+                            step_ms = float(np.nanmedian(np.diff(t_beh))) if len(t_beh) > 1 else 10.0
+
+                            rel_t, x_all, y_all, z_all, valid_mask = p3d.segment_condition_3d_reaches(
+                                dlc_df=df_dlc,
+                                frame_t_ms=frame_t_ms,
+                                event_ms=event_ms,
+                                keypoint="middle",
+                                pre_zero_ms=pre_ms,
+                                post_zero_ms=post_ms,
+                                step_ms=step_ms,
+                            )
+
+                            # Rotate into monkey task frame [Lateral X, Forward Y, Vertical Height Z] (mm)
+                            x_rot, y_rot, z_rot = x_all, y_all, z_all
+                            try:
+                                sess_lm = p3d.scan_session_landmarks(dlc_3d_dir) if hasattr(p3d, "scan_session_landmarks") else None
+                                R_task, p_start = p3d.compute_task_rotation_matrix(dlc_df=df_dlc, session_landmarks=sess_lm)
+                                pts_cam = np.stack([x_all, y_all, z_all], axis=0) - p_start.reshape(3, 1, 1)
+                                pts_task = np.einsum("ji,jkl->ikl", R_task, pts_cam)
+                                x_rot, y_rot, z_rot = pts_task[0], pts_task[1], pts_task[2]
+                            except Exception:
+                                pass
+
+                            n_events = len(event_ms)
+                            spd_3d_all = np.full((n_events, len(t_beh)), np.nan, dtype=float)
+                            norm_dist_3d_all = np.full((n_events, len(t_beh)), np.nan, dtype=float)
+                            xyz_3d_all = np.full((n_events, len(t_beh), 3), np.nan, dtype=float)
+
+                            for tr_i in range(n_events):
+                                x_tr = x_rot[tr_i]
+                                y_tr = y_rot[tr_i]
+                                z_tr = z_rot[tr_i]
+                                if np.sum(np.isfinite(x_tr)) >= 3:
+                                    proc = p3d.process_single_trial_3d(x_tr, y_tr, z_tr, rel_t, ref_time_ms=-600.0)
+                                    spd_tang = proc["speed_tangential"]  # physical cm/s
+                                    dist_sm = proc["dist_smooth"]        # mm
+                                    xs = proc.get("x_smooth", x_tr)
+                                    ys = proc.get("y_smooth", y_tr)
+                                    zs = proc.get("z_smooth", z_tr)
+
+                                    denom = np.nanmax(np.abs(dist_sm))
+                                    norm_d = dist_sm / denom if denom > 0 and np.isfinite(denom) else np.zeros_like(dist_sm)
+
+                                    if len(rel_t) == len(t_beh) and np.allclose(rel_t, t_beh, atol=1e-3):
+                                        spd_3d_all[tr_i] = spd_tang
+                                        norm_dist_3d_all[tr_i] = norm_d
+                                        xyz_3d_all[tr_i, :, 0] = xs
+                                        xyz_3d_all[tr_i, :, 1] = ys
+                                        xyz_3d_all[tr_i, :, 2] = zs
+                                    else:
+                                        spd_3d_all[tr_i] = np.interp(t_beh, rel_t, spd_tang, left=np.nan, right=np.nan)
+                                        norm_dist_3d_all[tr_i] = np.interp(t_beh, rel_t, norm_d, left=np.nan, right=np.nan)
+                                        xyz_3d_all[tr_i, :, 0] = np.interp(t_beh, rel_t, xs, left=np.nan, right=np.nan)
+                                        xyz_3d_all[tr_i, :, 1] = np.interp(t_beh, rel_t, ys, left=np.nan, right=np.nan)
+                                        xyz_3d_all[tr_i, :, 2] = np.interp(t_beh, rel_t, zs, left=np.nan, right=np.nan)
+
+                            if np.any(np.isfinite(spd_3d_all)):
+                                _KINEMATICS_CACHE[cache_key] = (norm_dist_3d_all, spd_3d_all, t_beh)
+                                _KINEMATICS_XYZ_CACHE[(str(sess_name), int(br_num), str(cand_file) if cand_file else "")] = xyz_3d_all
+                                return norm_dist_3d_all, spd_3d_all, t_beh
+            except Exception as e_3d:
+                print(f"[IntA Analysis] Note: 3D kinematics extraction fell back for BR_{br_num:03d}: {e_3d}")
+
+        # ---------------------------------------------------------------------
+        # 2. FALLBACK: 2D CAMERA 1 / CAMERA 0 KINEMATICS
+        # ---------------------------------------------------------------------
         cam_pos = pdata.get("beh_cam1_segs")
         cam_vel = pdata.get("beh_cam1_vel_segs")
         raw_names = pdata.get("beh_cam1_names")
@@ -304,7 +800,6 @@ def load_condition_kinematics(
         keypoints_order = tuple(PARAMS.kinematics.get("keypoints", ("middle", "wrist"))) if (PARAMS and hasattr(PARAMS, "kinematics") and PARAMS.kinematics.get("keypoints")) else ("middle", "wrist")
         beh_labels_display = rcp.simple_beh_labels(beh_labels_raw, keypoints_order) if rcp is not None else beh_labels_raw
 
-        # 1. Compute Normalized Distance matching plot_firing_rates.py
         norm_dist = None
         if rcp is not None:
             try:
@@ -320,7 +815,6 @@ def load_condition_kinematics(
                 norm_dist = None
 
         if norm_dist is None and cam_pos.ndim == 3:
-            # Inline fallback: middle finger distance from -600 ms reference normalized by max_abs
             idx_x, idx_y = find_keypoint_indices(names_list, "middle")
             if idx_x is None:
                 idx_x, idx_y = 0, 1
@@ -336,7 +830,6 @@ def load_condition_kinematics(
                 denom = np.nanmax(np.abs(d))
                 norm_dist[tr] = d / denom if denom > 0 and np.isfinite(denom) else np.zeros_like(d)
 
-        # 2. Instantaneous Speed
         idx_x, idx_y = find_keypoint_indices(names_list, "middle")
         if idx_x is None and len(names_list) >= 2:
             idx_x, idx_y = 0, 1
@@ -350,57 +843,208 @@ def load_condition_kinematics(
             dt_s = np.nanmedian(np.diff(t_beh)) / 1000.0
             spd = np.abs(np.gradient(norm_dist, dt_s, axis=-1))
 
+        _KINEMATICS_CACHE[cache_key] = (norm_dist, spd, t_beh)
         return norm_dist, spd, t_beh
     except Exception as e:
         print(f"[IntA Analysis] Note: Could not load PeriStim kinematics for BR_{br_num:03d}: {e}")
         return None, None, None
 
 
+def load_precomputed_kinematic_landmarks(
+    target_brs: Optional[List[int]] = None,
+    is_control: bool = False,
+    out_base: Optional[Path] = None,
+    sess_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Dict[str, float]]]:
+    """
+    Search for reach_endpoints_and_landmarks_summary.csv generated upstream by plot_3d_kinematics.py.
+    If found, extracts verified 3D physical touchscreen endpoints and kinematic milestones
+    (peak acceleration, peak speed, peak deceleration, reach endpoint / touch duration)
+    specifically for the evaluated condition and targets.
+    """
+    search_dirs = []
+    if out_base is not None:
+        search_dirs.extend([
+            out_base / "figures" / "3d_kinematics",
+            out_base / "3d_kinematics",
+            out_base / "tables",
+            out_base,
+        ])
+    if sess_dir is not None:
+        search_dirs.extend([
+            sess_dir / "results" / "figures" / "3d_kinematics",
+            sess_dir / "results" / "tables",
+            sess_dir / "results",
+        ])
+    search_dirs.extend([
+        Path.cwd() / "results" / "figures" / "3d_kinematics",
+        Path.cwd() / "results" / "tables",
+        Path.cwd() / "results",
+    ])
+
+    found_csv: Optional[Path] = None
+    for d in search_dirs:
+        cand = Path(d) / "reach_endpoints_and_landmarks_summary.csv"
+        if cand.exists() and cand.stat().st_size > 0:
+            found_csv = cand
+            break
+
+    if found_csv is None:
+        return None
+
+    try:
+        df = pd.read_csv(found_csv)
+        if df.empty or "target" not in df.columns:
+            return None
+
+        # Filter strictly by condition (never fall back to unrelated conditions in stale CSVs)
+        matched_df = pd.DataFrame()
+        if target_brs and "br_idx" in df.columns:
+            br_vals = pd.to_numeric(df["br_idx"], errors="coerce")
+            matched_df = df[br_vals.isin([int(b) for b in target_brs])]
+        elif is_control and "is_control" in df.columns:
+            ctrl_mask = df["is_control"].astype(bool)
+            if "cond_str" in df.columns:
+                ctrl_mask = ctrl_mask | df["cond_str"].astype(str).str.contains("Control", case=False)
+            matched_df = df[ctrl_mask]
+
+        if matched_df.empty:
+            return None
+
+        landmarks_by_tgt: Dict[str, Dict[str, float]] = {}
+        for tgt in ["A", "B"]:
+            tgt_rows = matched_df[matched_df["target"].astype(str).str.upper() == tgt]
+            if not tgt_rows.empty:
+                lm_entry = {
+                    "median_t_peak_accel": float(tgt_rows["median_t_peak_accel_ms"].median()),
+                    "median_t_peak_speed": float(tgt_rows["median_t_peak_speed_ms"].median()),
+                    "median_t_peak_decel": float(tgt_rows["median_t_peak_decel_ms"].median()),
+                    "median_t_endpoint": float(tgt_rows["median_t_endpoint_ms"].median()),
+                }
+                if "median_t_reach_start_ms" in tgt_rows.columns and tgt_rows["median_t_reach_start_ms"].notna().any():
+                    lm_entry["median_t_reach_start"] = float(tgt_rows["median_t_reach_start_ms"].median())
+                landmarks_by_tgt[tgt] = lm_entry
+
+        if landmarks_by_tgt:
+            print(f"[IntA Analysis] Loaded verified 3D kinematic milestones from {found_csv.name} (Prerequisite from plot_3d_kinematics.py)")
+            return landmarks_by_tgt
+
+    except Exception as e:
+        print(f"[IntA Analysis] Warning: Could not parse {found_csv.name}: {e}")
+
+    return None
+
+
 def compute_trial_kinematic_landmarks(
     s_tr: np.ndarray,
     d_tr: np.ndarray,
     t_beh_ref: np.ndarray,
-) -> Tuple[float, float, float, float]:
+    y_tr: Optional[np.ndarray] = None,
+) -> Tuple[float, float, float, float, float]:
     """
     Compute key kinematic milestone latencies (ms) relative to IR crossing (t = 0 ms):
-      1. Peak Acceleration: maximum acceleration (dv/dt) in [-100, t_peak_speed] ms.
+      0. Reach Start / Onset: forward movement onset prior to peak speed.
+      1. Peak Acceleration: maximum acceleration (dv/dt) in [-120, t_peak_speed] ms.
       2. Peak Speed: maximum speed in [0, 450] ms.
       3. Peak Deceleration: maximum deceleration (-dv/dt) in [t_peak_speed, t_endpoint + 60] ms.
-      4. Endpoint / Touch: peak normalized distance in [100, 500] ms.
+      4. Endpoint / Touch: peak forward-Y (or normalized distance) excursion in [100, 600] ms.
     """
+    has_s = bool(s_tr is not None and np.any(np.isfinite(s_tr)))
+    has_d = bool(d_tr is not None and np.any(np.isfinite(d_tr)))
+    has_y = bool(y_tr is not None and np.any(np.isfinite(y_tr)))
+    if not (has_s or has_d or has_y):
+        return np.nan, np.nan, np.nan, np.nan, np.nan
+
     dt_s = float(np.nanmedian(np.diff(t_beh_ref))) / 1000.0 if len(t_beh_ref) > 1 else 0.010
-    s_clean = np.nan_to_num(s_tr, nan=0.0)
+    s_clean = np.nan_to_num(s_tr, nan=0.0) if has_s else np.zeros_like(t_beh_ref, dtype=float)
     acc_tr = np.gradient(s_clean, dt_s)
 
     # 1. Peak Speed
-    spd_m = (t_beh_ref >= 0.0) & (t_beh_ref <= 450.0)
-    if np.any(spd_m) and np.any(np.isfinite(s_tr[spd_m])):
+    spd_m = (t_beh_ref >= 0.0) & (t_beh_ref <= 450.0) & np.isfinite(s_tr)
+    if has_s and np.any(spd_m):
         t_pk_spd = float(t_beh_ref[spd_m][np.nanargmax(s_tr[spd_m])])
+        pk_spd_val = float(np.nanmax(s_tr[spd_m]))
     else:
         t_pk_spd = 120.0
+        pk_spd_val = float(np.nanmax(s_tr)) if has_s else 0.0
+
+    # 0. Reach Start (physical onset before peak speed; falls back to REACH_START_MS)
+    t_reach_start = float(REACH_START_MS)
+    pre_m = (t_beh_ref >= -350.0) & (t_beh_ref <= t_pk_spd)
+    if has_s and np.any(pre_m) and pk_spd_val > 10.0:
+        idx_pre = np.flatnonzero(pre_m)
+        spd_thr = max(15.0, 0.12 * pk_spd_val)
+        below = idx_pre[s_clean[idx_pre] <= spd_thr]
+        if below.size > 0:
+            t_reach_start = float(np.clip(t_beh_ref[below[-1]], -320.0, min(-40.0, t_pk_spd - 30.0)))
+    elif has_d and np.any(pre_m):
+        idx_pre = np.flatnonzero(pre_m & np.isfinite(d_tr))
+        below = idx_pre[d_tr[idx_pre] <= 0.08]
+        if below.size > 0:
+            t_reach_start = float(np.clip(t_beh_ref[below[-1]], -320.0, min(-40.0, t_pk_spd - 30.0)))
 
     # 2. Peak Acceleration (forward reach onset before peak speed)
-    acc_m = (t_beh_ref >= -100.0) & (t_beh_ref <= t_pk_spd)
-    if np.any(acc_m) and np.any(np.isfinite(acc_tr[acc_m])):
+    acc_m = (t_beh_ref >= -120.0) & (t_beh_ref <= t_pk_spd) & np.isfinite(acc_tr)
+    if has_s and np.any(acc_m):
         t_pk_acc = float(t_beh_ref[acc_m][np.nanargmax(acc_tr[acc_m])])
     else:
         t_pk_acc = max(0.0, t_pk_spd * 0.45)
 
-    # 3. Touch Endpoint (reach apex / touch hold in [100, 500] ms)
-    arr_m = (t_beh_ref >= 100.0) & (t_beh_ref <= 500.0)
-    if np.any(arr_m) and np.any(np.isfinite(d_tr[arr_m])):
-        t_end = float(t_beh_ref[arr_m][np.nanargmax(d_tr[arr_m])])
+    # 3. Touch Endpoint: prefer physical 3D Forward-Y peak in [100, 600] ms (matching plot_3d_kinematics.py)
+    arr_y_m = (t_beh_ref >= 100.0) & (t_beh_ref <= 600.0) & (np.isfinite(y_tr) if has_y else False)
+    arr_d_m = (t_beh_ref >= 100.0) & (t_beh_ref <= 500.0) & (np.isfinite(d_tr) if has_d else False)
+    if has_y and np.any(arr_y_m):
+        t_end = float(t_beh_ref[arr_y_m][np.nanargmax(y_tr[arr_y_m])])
+    elif has_d and np.any(arr_d_m):
+        t_end = float(t_beh_ref[arr_d_m][np.nanargmax(d_tr[arr_d_m])])
     else:
         t_end = max(350.0, t_pk_spd + 180.0)
 
     # 4. Peak Deceleration (slowing down between peak speed and touch endpoint)
-    dec_m = (t_beh_ref >= t_pk_spd) & (t_beh_ref <= min(500.0, t_end + 60.0))
-    if np.any(dec_m) and np.any(np.isfinite(acc_tr[dec_m])):
+    dec_m = (t_beh_ref >= t_pk_spd) & (t_beh_ref <= min(600.0, t_end + 60.0)) & np.isfinite(acc_tr)
+    if has_s and np.any(dec_m):
         t_pk_dec = float(t_beh_ref[dec_m][np.nanargmin(acc_tr[dec_m])])
     else:
         t_pk_dec = t_pk_spd + (t_end - t_pk_spd) * 0.55
 
-    return t_pk_acc, t_pk_spd, t_pk_dec, t_end
+    return t_reach_start, t_pk_acc, t_pk_spd, t_pk_dec, t_end
+
+
+def resolve_session_dir(session: str, peri_root: Optional[Path] = None) -> Optional[Path]:
+    """
+    Robustly locate the root session directory (e.g. '20260116_NRR_RW012').
+    """
+    if peri_root:
+        p = Path(peri_root)
+        for parent in [
+            p.parents[2] if len(p.parents) > 2 else None,
+            p.parents[1] if len(p.parents) > 1 else None,
+            p.parent,
+        ]:
+            if parent is not None and parent.exists():
+                if (parent / "Video").exists() or (parent / "results").exists() or (parent / "Metadata").exists() or (parent / "metadata").exists():
+                    return parent
+
+    if SESSION_LOC and session and session in str(SESSION_LOC) and Path(SESSION_LOC).exists():
+        return Path(SESSION_LOC)
+
+    roots_to_check: List[Path] = []
+    if PARAMS and hasattr(PARAMS, "data_root"):
+        roots_to_check.append(Path(PARAMS.data_root))
+    roots_to_check.extend([
+        Path(r"Y:\Current Project Databases - NHP\2025 Cerebellum prosthesis"),
+        Path(r"\\cullenstor.win.ad.jhu.edu\data\Current Project Databases - NHP\2025 Cerebellum prosthesis"),
+    ])
+
+    for root in roots_to_check:
+        if root.exists():
+            for m in ["Nike", "Ada", "Bert"]:
+                mdir = root / m
+                if mdir.exists():
+                    matches = [d for d in mdir.glob(f"*{session}*") if d.is_dir() and not d.name.startswith(".")]
+                    if matches:
+                        return matches[0]
+    return None
 
 
 def load_real_reaching_dataset(
@@ -408,6 +1052,8 @@ def load_real_reaching_dataset(
     process_only: Optional[List[int]] = None,
     condition_filter: Optional[str] = None,
     all_controls: bool = False,
+    session: Optional[str] = None,
+    sess_dir: Optional[Path] = None,
 ) -> Optional[IntAReachingDataset]:
     """
     Load reaching data aligned to IR beam crossing (t = 0 ms).
@@ -415,21 +1061,43 @@ def load_real_reaching_dataset(
     """
     import pickle
 
-    out_base = OUT_BASE if OUT_BASE is not None else (REPO_ROOT / "results")
-    if peri_dir is None:
-        peri_dir = PERI_ROOT if PERI_ROOT is not None and PERI_ROOT.exists() else (out_base / "checkpoints" / "PeriStim")
+    if session is None:
+        session = os.environ.get("RCP_SESSION") or (PARAMS.session if PARAMS and hasattr(PARAMS, "session") else None)
 
-    peri_sorted_root = out_base / "checkpoints" / "spikesorting" / "PeriStim_sorted"
+    if sess_dir is None and session:
+        sess_dir = resolve_session_dir(session, peri_root=peri_dir)
+
+    out_base = (sess_dir / "results") if sess_dir else (OUT_BASE if OUT_BASE is not None else (REPO_ROOT / "results"))
+    if peri_dir is None:
+        cond_tag = f"cond_{'_'.join(str(c) for c in sorted(process_only))}" if (process_only and len(process_only) > 0) else "all"
+        spk_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting" if sess_dir else None
+        if spk_sort_root and cond_tag != "all" and (spk_sort_root / f"PeriStim_sorted_{cond_tag}").exists():
+            peri_dir = spk_sort_root / f"PeriStim_sorted_{cond_tag}"
+        elif spk_sort_root and (spk_sort_root / "PeriStim_sorted").exists():
+            peri_dir = spk_sort_root / "PeriStim_sorted"
+        elif sess_dir and (sess_dir / "results" / "checkpoints" / "PeriStim").exists():
+            peri_dir = sess_dir / "results" / "checkpoints" / "PeriStim"
+        elif PERI_ROOT is not None and Path(PERI_ROOT).exists():
+            peri_dir = Path(PERI_ROOT)
+        else:
+            peri_dir = out_base / "checkpoints" / "PeriStim"
+
+    peri_sorted_root = peri_dir
 
     # 1. Parse Metadata CSV to map Blackrock files (BR_File) to condition parameters
     meta_by_br: Dict[int, Dict[str, Any]] = {}
-    sess_dir = SESSION_LOC if SESSION_LOC is not None else (peri_dir.parents[2] if len(peri_dir.parents) >= 3 else None)
+    if sess_dir is None:
+        sess_dir = SESSION_LOC if SESSION_LOC is not None else (peri_dir.parents[2] if len(peri_dir.parents) >= 3 else None)
 
     meta_csv = None
     if METADATA_CSV and Path(METADATA_CSV).exists():
         meta_csv = Path(METADATA_CSV)
     elif sess_dir and (sess_dir / "Metadata").exists():
         cands = [f for f in (sess_dir / "Metadata").glob("*metadata*.csv") if not f.name.startswith("._")]
+        if cands:
+            meta_csv = cands[0]
+    elif sess_dir and (sess_dir / "metadata").exists():
+        cands = [f for f in (sess_dir / "metadata").glob("*metadata*.csv") if not f.name.startswith("._")]
         if cands:
             meta_csv = cands[0]
 
@@ -635,7 +1303,10 @@ def load_real_reaching_dataset(
     # 7. Iterate through files and extract aligned trials
     all_speeds: List[np.ndarray] = []
     all_dists: List[np.ndarray] = []
+    all_xyz: List[np.ndarray] = []
+    has_any_xyz = False
     all_labels: List[str] = []
+    all_t_reach_start: List[float] = []
     all_t_peak_accel: List[float] = []
     all_t_peak_speed: List[float] = []
     all_t_peak_decel: List[float] = []
@@ -662,8 +1333,12 @@ def load_real_reaching_dataset(
             m_br = re.search(r"BR_(\d+)", f.stem, re.IGNORECASE)
             br_num = int(m_br.group(1)) if m_br else -1
 
-            # Load ground-truth middle finger kinematics matching plot_firing_rates.py
-            cond_dist, cond_spd, cond_t = load_condition_kinematics(out_base, sess_name, br_num)
+            # Load ground-truth middle finger kinematics (3D tangential speed if available, fallback 2D)
+            cond_dist, cond_spd, cond_t = load_condition_kinematics(out_base, sess_name, br_num, cand_file=f)
+            cond_xyz = _KINEMATICS_XYZ_CACHE.get(
+                (str(sess_name), int(br_num), str(f)),
+                _KINEMATICS_XYZ_CACHE.get((str(sess_name), int(br_num), "")),
+            )
             if cond_t is not None and t_beh_ref is None:
                 t_beh_ref = cond_t
 
@@ -680,10 +1355,17 @@ def load_real_reaching_dataset(
                 target_str = str(data.get("target", "A")).upper().replace("TARGET_", "")
                 tr_idx_file = data.get("trial_indices", np.arange(n_tr_file))
 
-                # Use ground-truth middle finger kinematics from PeriStim
-                if cond_dist is not None and cond_spd is not None and len(cond_dist) > np.max(tr_idx_file):
-                    norm_pos_file = cond_dist[tr_idx_file]
-                    spd_file = cond_spd[tr_idx_file]
+                # Use ground-truth middle finger kinematics from 3D DLC / PeriStim
+                if cond_dist is not None and cond_spd is not None:
+                    if len(cond_dist) == n_tr_file:
+                        norm_pos_file = cond_dist
+                        spd_file = cond_spd
+                    elif len(cond_dist) > np.max(tr_idx_file):
+                        norm_pos_file = cond_dist[tr_idx_file]
+                        spd_file = cond_spd[tr_idx_file]
+                    else:
+                        norm_pos_file = cond_dist[:n_tr_file]
+                        spd_file = cond_spd[:n_tr_file]
                     if cond_t is not None:
                         t_beh_ref = cond_t
                 elif "norm_pos" in data and len(data["norm_pos"]) == n_tr_file:
@@ -693,15 +1375,29 @@ def load_real_reaching_dataset(
                     norm_pos_file = np.zeros((n_tr_file, len(t_beh_ref)))
                     spd_file = np.zeros((n_tr_file, len(t_beh_ref)))
 
+                if cond_xyz is not None:
+                    if len(cond_xyz) == n_tr_file:
+                        xyz_file = cond_xyz
+                    elif len(cond_xyz) > np.max(tr_idx_file):
+                        xyz_file = cond_xyz[tr_idx_file]
+                    else:
+                        xyz_file = cond_xyz[:n_tr_file]
+                    has_any_xyz = True
+                else:
+                    xyz_file = np.full((n_tr_file, len(t_beh_ref), 3), np.nan, dtype=float)
+
                 for tr_i in range(n_tr_file):
                     all_labels.append(target_str)
                     all_speeds.append(spd_file[tr_i:tr_i+1])
                     all_dists.append(norm_pos_file[tr_i:tr_i+1])
+                    all_xyz.append(xyz_file[tr_i:tr_i+1])
 
                     # Landmark calculations per trial
                     s_tr = spd_file[tr_i]
                     d_tr = norm_pos_file[tr_i]
-                    t_acc, t_spd, t_dec, t_end = compute_trial_kinematic_landmarks(s_tr, d_tr, t_beh_ref)
+                    y_tr = xyz_file[tr_i, :, 1] if xyz_file is not None else None
+                    t_start, t_acc, t_spd, t_dec, t_end = compute_trial_kinematic_landmarks(s_tr, d_tr, t_beh_ref, y_tr=y_tr)
+                    all_t_reach_start.append(t_start)
                     all_t_peak_accel.append(t_acc)
                     all_t_peak_speed.append(t_spd)
                     all_t_peak_decel.append(t_dec)
@@ -733,10 +1429,15 @@ def load_real_reaching_dataset(
             if not valid_trial_indices:
                 continue
 
-            # Use ground-truth middle finger kinematics from Camera 1
+            # Use ground-truth middle finger kinematics from 3D DLC / Camera 1
             if cond_dist is not None and cond_spd is not None and len(cond_dist) >= n_tr:
                 dst_arr = cond_dist[valid_trial_indices]
                 spd_arr = cond_spd[valid_trial_indices]
+                if cond_t is not None:
+                    t_beh_ref = cond_t
+            elif cond_dist is not None and cond_spd is not None and len(cond_dist) == len(valid_trial_indices):
+                dst_arr = cond_dist
+                spd_arr = cond_spd
                 if cond_t is not None:
                     t_beh_ref = cond_t
             else:
@@ -751,11 +1452,22 @@ def load_real_reaching_dataset(
                     spd_arr = np.zeros((len(valid_trial_indices), len(t_beh)))
                 dst_arr = np.zeros((len(valid_trial_indices), len(t_beh)))
 
+            if cond_xyz is not None and len(cond_xyz) >= n_tr:
+                xyz_arr_b = cond_xyz[valid_trial_indices]
+                has_any_xyz = True
+            elif cond_xyz is not None and len(cond_xyz) == len(valid_trial_indices):
+                xyz_arr_b = cond_xyz
+                has_any_xyz = True
+            else:
+                xyz_arr_b = np.full((len(valid_trial_indices), len(t_beh_ref), 3), np.nan, dtype=float)
+
             # Compute landmark times per valid trial
             for tr_local in range(len(spd_arr)):
                 s_tr = spd_arr[tr_local]
                 d_tr = dst_arr[tr_local]
-                t_acc, t_spd, t_dec, t_end = compute_trial_kinematic_landmarks(s_tr, d_tr, t_beh_ref)
+                y_tr = xyz_arr_b[tr_local, :, 1] if xyz_arr_b is not None else None
+                t_start, t_acc, t_spd, t_dec, t_end = compute_trial_kinematic_landmarks(s_tr, d_tr, t_beh_ref, y_tr=y_tr)
+                all_t_reach_start.append(t_start)
                 all_t_peak_accel.append(t_acc)
                 all_t_peak_speed.append(t_spd)
                 all_t_peak_decel.append(t_dec)
@@ -770,6 +1482,7 @@ def load_real_reaching_dataset(
 
             all_speeds.append(spd_arr)
             all_dists.append(dst_arr)
+            all_xyz.append(xyz_arr_b)
             all_labels.extend(lbls)
 
             # Slicing spikes from sorting or MUA
@@ -839,22 +1552,98 @@ def load_real_reaching_dataset(
     # Merge arrays
     merged_speeds = np.vstack(all_speeds)
     merged_dists = np.vstack(all_dists)
+    merged_xyz = np.concatenate(all_xyz, axis=0) if (all_xyz and has_any_xyz) else None
     merged_labels = np.array(all_labels)
+
+    t_start_arr = np.asarray(all_t_reach_start, float)
+    t_acc_arr = np.asarray(all_t_peak_accel, float)
+    t_spd_arr = np.asarray(all_t_peak_speed, float)
+    t_dec_arr = np.asarray(all_t_peak_decel, float)
+    t_end_arr = np.asarray(all_t_endpoint, float)
+
+    target_landmarks: Dict[str, Dict[str, float]] = {}
+    for tgt in ["A", "B"]:
+        m_tgt = (merged_labels == tgt)
+        if np.any(m_tgt):
+            end_sub = t_end_arr[m_tgt]
+            fin_end = np.isfinite(end_sub)
+            clean_m = m_tgt.copy()
+            if np.sum(fin_end) >= 3:
+                init_med = float(np.nanmedian(end_sub[fin_end]))
+                inliers = np.isfinite(t_end_arr) & (np.abs(t_end_arr - init_med) <= 150.0)
+                if np.any(m_tgt & inliers):
+                    clean_m = m_tgt & inliers
+            rs_vals = t_start_arr[clean_m]
+            ac_vals = t_acc_arr[clean_m]
+            sp_vals = t_spd_arr[clean_m]
+            dc_vals = t_dec_arr[clean_m]
+            en_vals = t_end_arr[clean_m]
+            target_landmarks[tgt] = {
+                "median_t_reach_start": float(np.nanmedian(rs_vals)) if np.any(np.isfinite(rs_vals)) else float(REACH_START_MS),
+                "median_t_peak_accel": float(np.nanmedian(ac_vals)) if np.any(np.isfinite(ac_vals)) else 60.0,
+                "median_t_peak_speed": float(np.nanmedian(sp_vals)) if np.any(np.isfinite(sp_vals)) else 120.0,
+                "median_t_peak_decel": float(np.nanmedian(dc_vals)) if np.any(np.isfinite(dc_vals)) else 220.0,
+                "median_t_endpoint": float(np.nanmedian(en_vals)) if np.any(np.isfinite(en_vals)) else 350.0,
+            }
+
+    # Load upstream verified 3D milestones from plot_3d_kinematics ONLY if exact condition matches
+    pre_landmarks = load_precomputed_kinematic_landmarks(
+        target_brs=found_brs,
+        is_control=(cond_type == "control_reach" or not is_stim),
+        out_base=out_base,
+        sess_dir=sess_dir,
+    )
+    if pre_landmarks:
+        for tgt, lm in pre_landmarks.items():
+            if tgt in target_landmarks or np.any(merged_labels == tgt):
+                if "median_t_reach_start" not in lm and tgt in target_landmarks:
+                    lm["median_t_reach_start"] = target_landmarks[tgt]["median_t_reach_start"]
+                target_landmarks[tgt] = lm
+                print(f"[IntA Analysis]   -> Applied verified 3D milestone for Target {tgt}: "
+                      f"Reach Endpoint = {lm['median_t_endpoint']:.1f} ms | Peak Speed = {lm['median_t_peak_speed']:.1f} ms")
+
+    # Global median fallbacks (average across available target landmarks if present)
+    if target_landmarks:
+        glob_start = float(np.mean([tl.get("median_t_reach_start", REACH_START_MS) for tl in target_landmarks.values()]))
+        glob_acc = float(np.mean([tl["median_t_peak_accel"] for tl in target_landmarks.values()]))
+        glob_spd = float(np.mean([tl["median_t_peak_speed"] for tl in target_landmarks.values()]))
+        glob_dec = float(np.mean([tl["median_t_peak_decel"] for tl in target_landmarks.values()]))
+        glob_end = float(np.mean([tl["median_t_endpoint"] for tl in target_landmarks.values()]))
+    else:
+        glob_start = float(np.nanmedian(t_start_arr)) if np.any(np.isfinite(t_start_arr)) else float(REACH_START_MS)
+        glob_acc = float(np.nanmedian(t_acc_arr)) if np.any(np.isfinite(t_acc_arr)) else 60.0
+        glob_spd = float(np.nanmedian(t_spd_arr)) if np.any(np.isfinite(t_spd_arr)) else 120.0
+        glob_dec = float(np.nanmedian(t_dec_arr)) if np.any(np.isfinite(t_dec_arr)) else 220.0
+        glob_end = float(np.nanmedian(t_end_arr)) if np.any(np.isfinite(t_end_arr)) else 350.0
 
     kinematics = {
         "speed": merged_speeds,
         "norm_pos": merged_dists,
         "dist": merged_dists,
-        "median_t_peak_accel": float(np.nanmedian(all_t_peak_accel)) if all_t_peak_accel else 60.0,
-        "median_t_peak_speed": float(np.nanmedian(all_t_peak_speed)) if all_t_peak_speed else 120.0,
-        "median_t_peak_decel": float(np.nanmedian(all_t_peak_decel)) if all_t_peak_decel else 220.0,
-        "median_t_endpoint": float(np.nanmedian(all_t_endpoint)) if all_t_endpoint else 350.0,
+        "xyz_3d": merged_xyz,
+        "t_reach_start_all": t_start_arr,
+        "t_peak_accel_all": t_acc_arr,
+        "t_peak_speed_all": t_spd_arr,
+        "t_peak_decel_all": t_dec_arr,
+        "t_endpoint_all": t_end_arr,
+        "target_landmarks": target_landmarks,
+        "median_t_reach_start": glob_start,
+        "median_t_peak_accel": glob_acc,
+        "median_t_peak_speed": glob_spd,
+        "median_t_peak_decel": glob_dec,
+        "median_t_endpoint": glob_end,
     }
 
     n_A = int(np.sum(merged_labels == "A"))
     n_B = int(np.sum(merged_labels == "B"))
     print(f"[IntA Analysis] Dataset Ready: {len(unit_ids_list)} IntA units across {len(merged_labels)} total reaches "
           f"(Target A: {n_A}, Target B: {n_B}) | Condition: {cond_label}")
+    for tgt in ["A", "B"]:
+        if tgt in target_landmarks:
+            tl = target_landmarks[tgt]
+            print(f"[IntA Analysis]   * Target {tgt} Kinematic Milestones: Peak Accel = {tl['median_t_peak_accel']:.1f} ms | "
+                  f"Peak Speed = {tl['median_t_peak_speed']:.1f} ms | Peak Decel = {tl['median_t_peak_decel']:.1f} ms | "
+                  f"Reach Endpoint = {tl['median_t_endpoint']:.1f} ms")
 
     if cond_type == "stim_reach" or is_stim:
         blank_win_ms = (-20.0, max(stim_dur_ms, 0.0) + 20.0)
@@ -882,6 +1671,13 @@ def load_real_reaching_dataset(
 # =============================================================================
 # 3. FIGURE 1: STAGGERED FORMATION & CLEAR TARGET A vs TARGET B SEPARATION
 # =============================================================================
+def _style_clean_axis(ax: plt.Axes) -> None:
+    """Remove grids and top/right black box outlines (spines) for clean plotting."""
+    ax.grid(False)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+
+
 def _render_target_columns_4row(
     fig: plt.Figure,
     gs: gridspec.GridSpec,
@@ -895,6 +1691,7 @@ def _render_target_columns_4row(
     t_grid: np.ndarray,
     search_mask: np.ndarray,
     sub_t: np.ndarray,
+    unit_stats: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Helper to render 4 staggered rows (Position, Speed, Raster, PSTH) into given subplots."""
     norm_pos_all = dataset.kinematics.get("norm_pos", dataset.kinematics.get("dist"))
@@ -907,6 +1704,11 @@ def _render_target_columns_4row(
     for tgt_name, tr_group, mat_rate, col_color, col_idx in configs:
         n_tr_tgt = len(tr_group)
         is_first_col = (col_idx == 0)
+
+        # Target-specific kinematics landmarks (NO averaging across different targets!)
+        tgt_letter = "A" if "A" in tgt_name else ("B" if "B" in tgt_name else None)
+        t_start_tgt = dataset.get_reach_start(tgt_letter)
+        t_acc_tgt, t_spd_tgt, t_dec_tgt, t_end_tgt = dataset.get_landmarks_for_trials(tr_group, target_fallback=tgt_letter)
 
         # ---------------------------------------------------------------------
         # Row 1: Middle Finger Normalized Position [0–1] (Matching plot_firing_rates.py)
@@ -928,11 +1730,13 @@ def _render_target_columns_4row(
             ax_pos.plot(dataset.t_beh_ms, mean_p, color=col_color, lw=2.4, label=f"Mean Position ({tgt_name})")
             ax_pos.fill_between(dataset.t_beh_ms, mean_p - sem_p, mean_p + sem_p, color=col_color, alpha=0.25)
 
+        ax_pos.axvspan(t_start_tgt, t_end_tgt, color="mediumseagreen", alpha=0.08)
+        ax_pos.axvline(t_start_tgt, color="gray", ls=":", lw=1.2, label=f"Reach Start ({t_start_tgt:.0f} ms)")
         ax_pos.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)" if blank_win is None else "Stim Onset (t=0)")
-        ax_pos.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({med_t_peak_accel:.0f} ms)")
-        ax_pos.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6, label=f"Peak Spd ({med_t_peak_spd:.0f} ms)")
-        ax_pos.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({med_t_peak_decel:.0f} ms)")
-        ax_pos.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5, label=f"Endpoint ({med_t_endpoint:.0f} ms)")
+        ax_pos.axvline(t_acc_tgt, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({t_acc_tgt:.0f} ms)")
+        ax_pos.axvline(t_spd_tgt, color="#7570b3", ls=":", lw=1.6, label=f"Peak Spd ({t_spd_tgt:.0f} ms)")
+        ax_pos.axvline(t_dec_tgt, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({t_dec_tgt:.0f} ms)")
+        ax_pos.axvline(t_end_tgt, color="forestgreen", ls="-.", lw=1.5, label=f"Endpoint ({t_end_tgt:.0f} ms)")
 
         if blank_win is not None:
             ax_pos.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5, label="Stim Blanking" if is_first_col else None)
@@ -944,36 +1748,38 @@ def _render_target_columns_4row(
             ax_pos.set_ylabel("Norm. Position [0–1]", fontsize=11, fontweight="bold")
         ax_pos.legend(loc="upper left", frameon=False, fontsize=8.5)
         ax_pos.tick_params(labelbottom=False)
-        ax_pos.grid(True, linestyle=":", alpha=0.4)
+        _style_clean_axis(ax_pos)
 
         # ---------------------------------------------------------------------
-        # Row 2: Middle Finger Speed [cm/s]
+        # Row 2: Middle Finger 3D Tangential Speed [cm/s]
         # ---------------------------------------------------------------------
         ax_spd = fig.add_subplot(gs[1, col_idx], sharex=ax_pos)
         if spd_all is not None and len(tr_group) > 0:
             spd_sub = spd_all[tr_group]
             mean_s = np.nanmean(spd_sub, axis=0)
             sem_s = np.nanstd(spd_sub, axis=0) / np.sqrt(max(len(spd_sub), 1))
-            ax_spd.plot(dataset.t_beh_ms, mean_s, color=col_color, lw=2.4, label=f"Mean Speed ({tgt_name})")
+            ax_spd.plot(dataset.t_beh_ms, mean_s, color=col_color, lw=2.4, label=f"Mean 3D Speed ({tgt_name})")
             ax_spd.fill_between(dataset.t_beh_ms, mean_s - sem_s, mean_s + sem_s, color=col_color, alpha=0.25)
 
+        ax_spd.axvspan(t_start_tgt, t_end_tgt, color="mediumseagreen", alpha=0.08)
+        ax_spd.axvline(t_start_tgt, color="gray", ls=":", lw=1.2)
         ax_spd.axvline(0, color="red", ls="--", lw=1.5)
-        ax_spd.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_spd.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
+        ax_spd.axvline(t_acc_tgt, color="#0072B2", ls=":", lw=1.5)
+        ax_spd.axvline(t_spd_tgt, color="#7570b3", ls=":", lw=1.6)
+        ax_spd.axvline(t_dec_tgt, color="#d95f02", ls=":", lw=1.5)
+        ax_spd.axvline(t_end_tgt, color="forestgreen", ls="-.", lw=1.5)
 
         if blank_win is not None:
             ax_spd.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5)
 
         ax_spd.set_xlim(WIN_PLOT_MS)
         ax_spd.set_ylim(0, max_spd)
-        ax_spd.set_title(f"2. Middle Finger Speed (cm/s) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
+        ax_spd.set_title(f"2. Middle Finger 3D Tangential Speed (cm/s) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
         if is_first_col:
-            ax_spd.set_ylabel("Speed (cm/s)", fontsize=11, fontweight="bold")
+            ax_spd.set_ylabel("3D Tangential Speed (cm/s)", fontsize=11, fontweight="bold")
         ax_spd.legend(loc="upper right", frameon=False, fontsize=8.5)
         ax_spd.tick_params(labelbottom=False)
-        ax_spd.grid(True, linestyle=":", alpha=0.4)
+        _style_clean_axis(ax_spd)
 
         # ---------------------------------------------------------------------
         # Row 3: Spike Raster (NO EMPTY TRIALS, 1 to N_valid)
@@ -990,11 +1796,13 @@ def _render_target_columns_4row(
                 if len(in_win) > 0:
                     ax_rast.vlines(in_win, row_num + 0.6, row_num + 1.4, color=col_color, lw=1.3, alpha=0.9)
 
+        ax_rast.axvspan(REACH_START_MS, t_end_tgt, color="mediumseagreen", alpha=0.08)
+        ax_rast.axvline(REACH_START_MS, color="gray", ls=":", lw=1.2)
         ax_rast.axvline(0, color="red", ls="--", lw=1.5)
-        ax_rast.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_rast.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_rast.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_rast.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
+        ax_rast.axvline(t_acc_tgt, color="#0072B2", ls=":", lw=1.5)
+        ax_rast.axvline(t_spd_tgt, color="#7570b3", ls=":", lw=1.6)
+        ax_rast.axvline(t_dec_tgt, color="#d95f02", ls=":", lw=1.5)
+        ax_rast.axvline(t_end_tgt, color="forestgreen", ls="-.", lw=1.5)
 
         if blank_win is not None:
             ax_rast.axvspan(b0, b1, color="gray", alpha=0.45, zorder=5)
@@ -1007,7 +1815,7 @@ def _render_target_columns_4row(
         if is_first_col:
             ax_rast.set_ylabel("Trial Number (1 to N)", fontsize=11, fontweight="bold")
         ax_rast.tick_params(labelbottom=False)
-        ax_rast.grid(True, linestyle=":", alpha=0.3)
+        _style_clean_axis(ax_rast)
 
         # ---------------------------------------------------------------------
         # Row 4: Instantaneous Firing Rate PSTH (Mean ± SEM in Hz)
@@ -1040,12 +1848,14 @@ def _render_target_columns_4row(
                 ax_psth.annotate(f"Peak: {pk_val:.1f} Hz\n({pk_t:+.0f} ms)", (pk_t, pk_val),
                                  textcoords="offset points", xytext=(8, 4), fontsize=9, fontweight="bold", color="crimson")
 
-        ax_psth.axvspan(BASELINE_WIN_MS[0], BASELINE_WIN_MS[1], color="gray", alpha=0.10, label="Baseline Rest")
+        ax_psth.axvspan(t_start_tgt, t_end_tgt, color="mediumseagreen", alpha=0.10, label=f"Reach Epoch ([{t_start_tgt:.0f}, {t_end_tgt:.0f}] ms)")
+        ax_psth.axvspan(NON_REACH_WIN_MS[0], NON_REACH_WIN_MS[1], color="lightgray", alpha=0.10, label=f"Non-Reach Base ([{NON_REACH_WIN_MS[0]:.0f}, {NON_REACH_WIN_MS[1]:.0f}] ms)")
+        ax_psth.axvline(t_start_tgt, color="gray", ls=":", lw=1.2)
         ax_psth.axvline(0, color="red", ls="--", lw=1.5)
-        ax_psth.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_psth.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_psth.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_psth.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
+        ax_psth.axvline(t_acc_tgt, color="#0072B2", ls=":", lw=1.5)
+        ax_psth.axvline(t_spd_tgt, color="#7570b3", ls=":", lw=1.6)
+        ax_psth.axvline(t_dec_tgt, color="#d95f02", ls=":", lw=1.5)
+        ax_psth.axvline(t_end_tgt, color="forestgreen", ls="-.", lw=1.5)
 
         if blank_win is not None:
             ax_psth.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5, label=f"Stim Blanking ({b0:+.0f} to {b1:+.0f} ms)" if is_first_col else None)
@@ -1057,7 +1867,85 @@ def _render_target_columns_4row(
             ax_psth.set_ylabel("Firing Rate (Hz)", fontsize=11, fontweight="bold")
         ax_psth.set_xlabel("Time from IR Beam Crossing (ms)", fontsize=11, fontweight="bold")
         ax_psth.legend(loc="upper left", frameon=False, fontsize=8.5)
-        ax_psth.grid(True, linestyle=":", alpha=0.4)
+        _style_clean_axis(ax_psth)
+
+
+def _render_unit_ephys_strip(
+    fig: plt.Figure,
+    gs_top: gridspec.GridSpecFromSubplotSpec,
+    dataset: IntAReachingDataset,
+    unit_id: int,
+    trial_spikes: List[np.ndarray],
+) -> None:
+    """
+    Render the 2-panel Single-Unit Electrophysiology & Waveform Characterization strip:
+      0A: Peak-Channel Spike Waveform (individual traces + Mean ± SD)
+      0B: Inter-Spike Interval (ISI) Histogram (0–50 ms)
+    """
+    ep = dataset.unit_waveforms.get(int(unit_id)) if hasattr(dataset, "unit_waveforms") else None
+
+    # -------------------------------------------------------------------------
+    # Panel 0A: Peak-Channel Spike Waveform
+    # -------------------------------------------------------------------------
+    ax_wf = fig.add_subplot(gs_top[0, 0])
+    if ep is not None and "wf_mean_pk" in ep:
+        t_wf = ep["t_wf_ms"]
+        mean_pk = ep["wf_mean_pk"]
+        std_pk = ep.get("wf_std_pk", np.zeros_like(mean_pk))
+        raw_pk = ep.get("wf_samples_pk")
+        pk_ch = ep.get("pk_ch_id", "?")
+
+        if raw_pk is not None and raw_pk.ndim == 2 and raw_pk.shape[0] > 0:
+            for r_i in range(raw_pk.shape[0]):
+                ax_wf.plot(t_wf, raw_pk[r_i], color="#6c7a89", lw=0.65, alpha=0.18, zorder=1)
+        ax_wf.fill_between(t_wf, mean_pk - std_pk, mean_pk + std_pk, color="#1f4e79", alpha=0.25, zorder=2, label="± SD")
+        ax_wf.plot(t_wf, mean_pk, color="#1f4e79", lw=2.4, zorder=3, label="Mean Template")
+        ax_wf.axhline(0.0, color="gray", ls="--", lw=0.8, alpha=0.6)
+        ax_wf.axvline(0.0, color="crimson", ls=":", lw=1.0, alpha=0.7)
+        ax_wf.set_xlim(float(t_wf[0]), float(t_wf[-1]))
+        ax_wf.set_title(f"0A. Spike Waveform (Ch {pk_ch})", fontsize=11.5, fontweight="bold", pad=6)
+    else:
+        ax_wf.text(
+            0.5, 0.5, "Spike Waveform Unavailable\n(SortingAnalyzer not found)",
+            transform=ax_wf.transAxes, ha="center", va="center", fontsize=9.5, color="#555555",
+        )
+        ax_wf.set_title("0A. Spike Waveform", fontsize=11.5, fontweight="bold", pad=6)
+    ax_wf.set_xlabel("Time from Spike Extremum (ms)", fontsize=9.5, fontweight="bold")
+    ax_wf.set_ylabel("Amplitude (µV)", fontsize=9.5, fontweight="bold")
+    _style_clean_axis(ax_wf)
+
+    # -------------------------------------------------------------------------
+    # Panel 0B: Inter-Spike Interval (ISI) Distribution (0–50 ms)
+    # -------------------------------------------------------------------------
+    ax_isi = fig.add_subplot(gs_top[0, 1])
+    isis_ms = ep.get("isis_ms") if ep is not None else None
+    if isis_ms is None or len(isis_ms) == 0:
+        # Fallback to trial-window spikes
+        trial_isis = []
+        for spk in trial_spikes:
+            s_arr = np.sort(np.asarray(spk, float))
+            s_arr = s_arr[np.isfinite(s_arr)]
+            if s_arr.size >= 2:
+                d = np.diff(s_arr)
+                trial_isis.append(d[d > 0])
+        if trial_isis:
+            isis_ms = np.concatenate(trial_isis)
+
+    if isis_ms is not None and len(isis_ms) > 0:
+        bins = np.arange(0.0, 51.0, 1.0)
+        isi_win = isis_ms[(isis_ms >= 0.0) & (isis_ms <= 50.0)]
+        ax_isi.hist(isi_win, bins=bins, color="#3b6e8c", edgecolor="white", linewidth=0.5, alpha=0.88)
+        ax_isi.axvline(2.0, color="crimson", ls="--", lw=1.4, label="2 ms Refractory")
+        ax_isi.set_xlim(0.0, 50.0)
+    else:
+        ax_isi.text(
+            0.5, 0.5, "Insufficient Spikes for ISI",
+            transform=ax_isi.transAxes, ha="center", va="center", fontsize=9.5, color="#555555",
+        )
+    ax_isi.set_title("0B. ISI Distribution (0–50 ms)", fontsize=11.5, fontweight="bold", pad=6)
+    ax_isi.set_xlabel("Inter-Spike Interval (ms)", fontsize=9.5, fontweight="bold")
+    ax_isi.set_ylabel("Spike Count", fontsize=9.5, fontweight="bold")
+    _style_clean_axis(ax_isi)
 
 
 def plot_inta_single_unit_profile(
@@ -1065,18 +1953,18 @@ def plot_inta_single_unit_profile(
     unit_id: int,
     out_path: Path,
     br_tag: Optional[str] = None,
+    unit_stats: Optional[Dict[str, Any]] = None,
 ) -> None:
     """
     Figure 1: Single-Unit IntA Firing Profile Centered on IR Beam Crossing (t = 0 ms).
-    Outputs:
-      1. Dedicated single-target figure for Target A in single_unit_profiles/target_A/
-      2. Dedicated single-target figure for Target B in single_unit_profiles/target_B/
-      3. Side-by-side comparison figure in single_unit_profiles/comparison_A_vs_B/ (and out_path)
+    Outputs directly into `out_path` (reach_modulated or non_reach_modulated folder):
+      - Side-by-side Target A vs Target B comparison when both targets exist.
+      - Single-target figure when only Target A or only Target B exists.
     Each with 4 staggered subplots per target:
-      * Row 1: Middle Finger Normalized Position [0–1] (matching plot_firing_rates.py)
+      * Row 1: Middle Finger Normalized Position [0–1]
       * Row 2: Middle Finger Speed [cm/s]
-      * Row 3: Spike Raster (Individual Reaching Trials, NO blank rows!)
-      * Row 4: Instantaneous Firing Rate PSTH [Hz]
+      * Row 3: Spike Raster (Individual Reaching Trials, NO blank rows)
+      * Row 4: Instantaneous Firing Rate PSTH [Hz] with Reach & Non-Reach epochs
     """
     if br_tag is None:
         br_tag = dataset.get_br_condition_tag()
@@ -1104,8 +1992,15 @@ def plot_inta_single_unit_profile(
 
     # Global max speed and firing rate for shared Y-axis scaling
     spd_all = dataset.kinematics.get("speed")
-    max_spd = float(np.nanpercentile(spd_all, 99)) * 1.15 if spd_all is not None and spd_all.size > 0 else 0.05
-    max_spd = max(max_spd, 0.02)
+    if spd_all is not None and spd_all.size > 0 and np.any(np.isfinite(spd_all)):
+        p99 = float(np.nanpercentile(spd_all, 99))
+        max_spd = p99 * 1.15 if p99 > 0 else 120.0
+        if max_spd > 1.0:
+            max_spd = max(max_spd, 50.0)
+        else:
+            max_spd = max(max_spd, 0.05)
+    else:
+        max_spd = 120.0
 
     all_rates = np.vstack([mat_A, mat_B]) if (len(mat_A) > 0 and len(mat_B) > 0) else (mat_A if len(mat_A) > 0 else mat_B)
     max_fr = float(np.nanmax(np.nanmean(all_rates, axis=0))) * 1.35 if len(all_rates) > 0 else 20.0
@@ -1118,499 +2013,127 @@ def plot_inta_single_unit_profile(
     sub_t = t_grid[search_mask]
 
     unit_type_str = "Spike-Sorted Single Unit" if dataset.is_sorted else "Channel Contact MUA"
-    base_dir = out_path if out_path.is_dir() else out_path.parent
-    target_a_dir = base_dir / "target_A"
-    target_b_dir = base_dir / "target_B"
-    comp_dir = base_dir / "comparison_A_vs_B"
+    base_dir = out_path if (out_path.is_dir() or out_path.suffix == "") else out_path.parent
+    base_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. DEDICATED SINGLE-TARGET FIGURE: TARGET A
-    if n_A > 0:
-        target_a_dir.mkdir(parents=True, exist_ok=True)
-        fig_A = plt.figure(figsize=(9.5, 13))
-        gs_A = gridspec.GridSpec(4, 1, height_ratios=[1.0, 1.0, 1.4, 1.2], hspace=0.35)
-        _render_target_columns_4row(
-            fig_A, gs_A, [("Target A", idx_A, mat_A, COLORS["A"], 0)],
-            dataset, trial_spikes, med_t_peak_spd, med_t_endpoint, max_spd, max_fr,
-            t_grid, search_mask, sub_t
-        )
-        fig_A.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [{br_tag}]\n"
-            f"Condition: {dataset.condition_label} | Monkey: {dataset.monkey}\n"
-            f"Centered on IR Beam Crossing (t = 0 ms) | Target A (n = {n_A} Reaches)",
-            fontsize=13, fontweight="bold", y=0.995,
-        )
-        tgt_a_out = target_a_dir / f"IntA_unit_{unit_id:03d}_{br_tag}_TargetA.png"
-        fig_A.savefig(tgt_a_out, dpi=200, bbox_inches="tight")
-        plt.close(fig_A)
+    # Batch and MI badge for title
+    badge_str = ""
+    if unit_stats:
+        mi = unit_stats.get("reach_modulation_index", unit_stats.get("modulation_index"))
+        is_rm = unit_stats.get("is_reach_modulated", (mi > REACH_MODULATION_THRESHOLD) if mi is not None else False)
+        if mi is not None:
+            tag = "Reach-Modulated" if is_rm else "Non-Reach-Modulated"
+            badge_str = f" | {tag} [MI = {mi:+.2f}]"
 
-    # 2. DEDICATED SINGLE-TARGET FIGURE: TARGET B
-    if n_B > 0:
-        target_b_dir.mkdir(parents=True, exist_ok=True)
-        fig_B = plt.figure(figsize=(9.5, 13))
-        gs_B = gridspec.GridSpec(4, 1, height_ratios=[1.0, 1.0, 1.4, 1.2], hspace=0.35)
-        _render_target_columns_4row(
-            fig_B, gs_B, [("Target B", idx_B, mat_B, COLORS["B"], 0)],
-            dataset, trial_spikes, med_t_peak_spd, med_t_endpoint, max_spd, max_fr,
-            t_grid, search_mask, sub_t
-        )
-        fig_B.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [{br_tag}]\n"
-            f"Condition: {dataset.condition_label} | Monkey: {dataset.monkey}\n"
-            f"Centered on IR Beam Crossing (t = 0 ms) | Target B (n = {n_B} Reaches)",
-            fontsize=13, fontweight="bold", y=0.995,
-        )
-        tgt_b_out = target_b_dir / f"IntA_unit_{unit_id:03d}_{br_tag}_TargetB.png"
-        fig_B.savefig(tgt_b_out, dpi=200, bbox_inches="tight")
-        plt.close(fig_B)
+    reg_lbl = getattr(dataset, "region_label", "IntA")
+    reg_full = "Anterior Interposed Nucleus (IntA)" if reg_lbl == "IntA" else f"Utah Array ({reg_lbl})"
 
-    # 3. SIDE-BY-SIDE TARGET A vs TARGET B COMPARISON
+    # 1. SIDE-BY-SIDE TARGET A vs TARGET B COMPARISON (when both exist)
     if has_both:
-        comp_dir.mkdir(parents=True, exist_ok=True)
-        fig_comp = plt.figure(figsize=(16, 13))
-        gs_comp = gridspec.GridSpec(4, 2, height_ratios=[1.0, 1.0, 1.4, 1.2], hspace=0.35, wspace=0.22)
+        fig_comp = plt.figure(figsize=(16.5, 16.0))
+        outer_comp = gridspec.GridSpec(2, 1, height_ratios=[0.95, 4.6], hspace=0.22, top=0.90)
+        gs_top_comp = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer_comp[0], wspace=0.24)
+        gs_comp = gridspec.GridSpecFromSubplotSpec(4, 2, subplot_spec=outer_comp[1], height_ratios=[1.0, 1.0, 1.4, 1.2], hspace=0.35, wspace=0.22)
+        _render_unit_ephys_strip(fig_comp, gs_top_comp, dataset, unit_id, trial_spikes)
         configs = [("Target A", idx_A, mat_A, COLORS["A"], 0),
                    ("Target B", idx_B, mat_B, COLORS["B"], 1)]
         _render_target_columns_4row(
             fig_comp, gs_comp, configs,
             dataset, trial_spikes, med_t_peak_spd, med_t_endpoint, max_spd, max_fr,
-            t_grid, search_mask, sub_t
+            t_grid, search_mask, sub_t, unit_stats=unit_stats,
         )
         fig_comp.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [{br_tag}]\n"
+            f"{reg_full} | {unit_type_str} {unit_id:03d} [{br_tag}]{badge_str}\n"
             f"Condition: {dataset.condition_label} | Monkey: {dataset.monkey}\n"
             f"Centered on IR Beam Crossing (t = 0 ms) | Target A (n = {n_A}) vs Target B (n = {n_B})",
-            fontsize=14, fontweight="bold", y=0.995,
+            fontsize=14, fontweight="bold", y=0.975,
         )
-        comp_out = comp_dir / f"IntA_unit_{unit_id:03d}_{br_tag}_TargetA_vs_TargetB.png"
+        comp_out = base_dir / f"{reg_lbl}_unit_{unit_id:03d}_{br_tag}_TargetA_vs_TargetB.png"
         fig_comp.savefig(comp_out, dpi=200, bbox_inches="tight")
         plt.close(fig_comp)
 
-    print(f"  [saved] IntA_unit_{unit_id:03d}_{br_tag} (per target profiles)")
-
-
-# =============================================================================
-# 3B. MULTI-CONDITION COMPARISON PROFILES
-# =============================================================================
-def get_condition_palette(br_indices: List[int], datasets_by_br: Dict[int, IntAReachingDataset]) -> Dict[int, str]:
-    """
-    Assign distinct, publication-grade colors to each Blackrock condition:
-      - Control conditions: Royal Blue ('#1f77b4')
-      - Stim conditions: Distinct high-contrast palette based on stim duration or order
-    """
-    stim_colors_by_duration = {
-        2.5:   "#8c564b",  # Brown / Rust
-        5.0:   "#9467bd",  # Purple
-        10.0:  "#e377c2",  # Magenta / Pink
-        20.0:  "#17becf",  # Teal / Cyan
-        50.0:  "#2ca02c",  # Green
-        100.0: "#d62728",  # Crimson / Red
-    }
-    fallback_palette = [
-        "#d62728", "#ff7f0e", "#2ca02c", "#9467bd", "#17becf", "#8c564b", "#e377c2", "#bcbd22", "#333333"
-    ]
-    cond_colors: Dict[int, str] = {}
-    fallback_idx = 0
-
-    for b in sorted(br_indices):
-        ds = datasets_by_br.get(b)
-        if ds is not None and ds.condition_type == "control_reach":
-            cond_colors[b] = "#1f77b4"  # Royal blue for control
-        elif ds is not None and ds.stim_dur_ms in stim_colors_by_duration:
-            cond_colors[b] = stim_colors_by_duration[ds.stim_dur_ms]
-        else:
-            cond_colors[b] = fallback_palette[fallback_idx % len(fallback_palette)]
-            fallback_idx += 1
-
-    return cond_colors
-
-
-def _render_multi_condition_target_columns_4row(
-    fig: plt.Figure,
-    gs: gridspec.GridSpec,
-    configs: List[Tuple[str, str, int]],  # (target_display_name, target_letter, col_idx)
-    datasets_by_br: Dict[int, IntAReachingDataset],
-    cond_colors: Dict[int, str],
-    unit_id: int,
-    med_t_peak_accel: float,
-    med_t_peak_spd: float,
-    med_t_peak_decel: float,
-    med_t_endpoint: float,
-    max_spd: float,
-    max_fr: float,
-    t_grid: np.ndarray,
-) -> None:
-    """Helper to render 4 staggered rows (Position, Speed, Separated Raster, Overlaid PSTH) for multi-condition comparison."""
-    for tgt_name, tgt_letter, col_idx in configs:
-        is_first_col = (col_idx == 0)
-
-        # ---------------------------------------------------------------------
-        # Row 1: Forward Hand Position (Norm 0-1) across Conditions
-        # ---------------------------------------------------------------------
-        ax_pos = fig.add_subplot(gs[0, col_idx])
-        for b_idx, ds in datasets_by_br.items():
-            idx_tgt = np.flatnonzero(ds.target_labels == tgt_letter)
-            if len(idx_tgt) == 0:
-                continue
-            norm_pos = ds.kinematics.get("norm_pos", ds.kinematics.get("dist"))
-            if norm_pos is not None and len(norm_pos) > np.max(idx_tgt):
-                pos_sub = norm_pos[idx_tgt]
-                m_p = np.nanmean(pos_sub, axis=0)
-                s_p = np.nanstd(pos_sub, axis=0) / np.sqrt(max(len(pos_sub), 1))
-                c_col = cond_colors.get(b_idx, "#333333")
-                ax_pos.plot(ds.t_beh_ms, m_p, color=c_col, lw=2.2, label=f"BR {b_idx:03d} (n={len(idx_tgt)})")
-                ax_pos.fill_between(ds.t_beh_ms, m_p - s_p, m_p + s_p, color=c_col, alpha=0.18)
-
-        ax_pos.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)")
-        ax_pos.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({med_t_peak_accel:.0f} ms)")
-        ax_pos.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6, label=f"Peak Speed ({med_t_peak_spd:.0f} ms)")
-        ax_pos.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({med_t_peak_decel:.0f} ms)")
-        ax_pos.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5, label=f"Touch Endpoint ({med_t_endpoint:.0f} ms)")
-
-        ax_pos.set_xlim(WIN_PLOT_MS)
-        ax_pos.set_ylim(-0.08, 1.08)
-        ax_pos.set_title(f"1. Forward Hand Position (Norm 0–1) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
-        if is_first_col:
-            ax_pos.set_ylabel("Norm. Position [0–1]", fontsize=10.5, fontweight="bold")
-            ax_pos.legend(loc="upper left", frameon=False, fontsize=8.0, ncol=min(len(datasets_by_br), 3))
-        ax_pos.tick_params(labelbottom=False)
-        ax_pos.grid(True, linestyle=":", alpha=0.4)
-
-        # ---------------------------------------------------------------------
-        # Row 2: Instantaneous Speed (cm/s) across Conditions
-        # ---------------------------------------------------------------------
-        ax_spd = fig.add_subplot(gs[1, col_idx], sharex=ax_pos)
-        for b_idx, ds in datasets_by_br.items():
-            idx_tgt = np.flatnonzero(ds.target_labels == tgt_letter)
-            if len(idx_tgt) == 0:
-                continue
-            spd_arr = ds.kinematics.get("speed")
-            if spd_arr is not None and len(spd_arr) > np.max(idx_tgt):
-                spd_sub = spd_arr[idx_tgt]
-                m_s = np.nanmean(spd_sub, axis=0)
-                s_s = np.nanstd(spd_sub, axis=0) / np.sqrt(max(len(spd_sub), 1))
-                c_col = cond_colors.get(b_idx, "#333333")
-                ax_spd.plot(ds.t_beh_ms, m_s, color=c_col, lw=2.2, label=f"BR {b_idx:03d}")
-                ax_spd.fill_between(ds.t_beh_ms, m_s - s_s, m_s + s_s, color=c_col, alpha=0.18)
-
-        ax_spd.axvline(0, color="red", ls="--", lw=1.5)
-        ax_spd.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_spd.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
-
-        ax_spd.set_xlim(WIN_PLOT_MS)
-        ax_spd.set_ylim(0, max_spd)
-        ax_spd.set_title(f"2. Instantaneous Speed (cm/s) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
-        if is_first_col:
-            ax_spd.set_ylabel("Speed (cm/s)", fontsize=10.5, fontweight="bold")
-        ax_spd.tick_params(labelbottom=False)
-        ax_spd.grid(True, linestyle=":", alpha=0.4)
-
-        # ---------------------------------------------------------------------
-        # Row 3: Spike Raster (Grouped & Separated by Condition Block)
-        # ---------------------------------------------------------------------
-        ax_rast = fig.add_subplot(gs[2, col_idx], sharex=ax_pos)
-        curr_y = 1
-        block_centers = []
-        divider_ys = []
-        total_trials = 0
-
-        for b_idx, ds in datasets_by_br.items():
-            idx_tgt = np.flatnonzero(ds.target_labels == tgt_letter)
-            n_tr = len(idx_tgt)
-            if n_tr == 0:
-                continue
-            total_trials += n_tr
-            y_start = curr_y
-            if y_start > 1:
-                divider_ys.append(y_start - 0.5)
-
-            c_col = cond_colors.get(b_idx, "#333333")
-            spk_list = ds.unit_spikes.get(unit_id, [])
-            blank_win = ds.blank_win_ms
-            b0, b1 = blank_win if blank_win is not None else (None, None)
-
-            for tr_local, tr_orig in enumerate(idx_tgt):
-                y_tr = curr_y + tr_local
-                spks = np.asarray(spk_list[tr_orig], float) if tr_orig < len(spk_list) else np.zeros(0, float)
-                spks = spks[np.isfinite(spks)]
-                if blank_win is not None:
-                    spks = spks[(spks < b0) | (spks > b1)]
-                if len(spks) > 0:
-                    ax_rast.vlines(spks, y_tr - 0.38, y_tr + 0.38, color=c_col, lw=1.2, alpha=0.9)
-
-            # Draw condition-specific blanking rectangle across this condition's trial rows
-            if blank_win is not None:
-                rect = mpatches.Rectangle(
-                    (b0, y_start - 0.48),
-                    b1 - b0,
-                    n_tr + 0.05,
-                    facecolor="gray",
-                    alpha=0.35,
-                    zorder=2,
-                    edgecolor="none",
-                )
-                ax_rast.add_patch(rect)
-
-            # In-plot condition tag
-            short_desc = f"{ds.stim_dur_ms:.0f}ms stim" if ds.stim_dur_ms > 0 else "Control"
-            blank_info = f" [blank: {b0:+.0f}..{b1:+.0f}ms]" if blank_win is not None else ""
-            tag_str = f"BR {b_idx:03d}: {short_desc}{blank_info} (n={n_tr})"
-            ax_rast.text(
-                WIN_PLOT_MS[0] + 12, y_start - 0.1, tag_str,
-                fontsize=8.0, fontweight="bold", color=c_col, va="top", ha="left",
-                bbox=dict(boxstyle="round,pad=0.22", facecolor="white", alpha=0.90, edgecolor=c_col, lw=0.9),
-                zorder=6,
-            )
-
-            center_y = (y_start + (curr_y + n_tr - 1)) / 2.0
-            block_centers.append((center_y, f"BR {b_idx:03d}\n(n={n_tr})"))
-            curr_y += n_tr + 1
-
-        # Dividing lines between condition blocks
-        for div_y in divider_ys:
-            ax_rast.axhline(div_y, color="black", lw=1.2, ls="--", alpha=0.85, zorder=5)
-
-        ax_rast.axvline(0, color="red", ls="--", lw=1.5)
-        ax_rast.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_rast.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_rast.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_rast.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
-
-        ax_rast.set_xlim(WIN_PLOT_MS)
-        ax_rast.set_ylim(max(curr_y - 0.5, 1.5), 0.5)  # Inverted so Trial 1 is at top
-        if block_centers:
-            ax_rast.set_yticks([bc[0] for bc in block_centers])
-            ax_rast.set_yticklabels([bc[1] for bc in block_centers], fontsize=8.5, fontweight="bold")
-        if is_first_col:
-            ax_rast.set_ylabel("Condition & Trials", fontsize=11, fontweight="bold")
-        ax_rast.set_title(f"3. Spike Raster (Separated by Condition, n = {total_trials}) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
-        ax_rast.tick_params(labelbottom=False)
-        ax_rast.grid(True, linestyle=":", alpha=0.3)
-
-        # ---------------------------------------------------------------------
-        # Row 4: Instantaneous Firing Rate PSTH (One Colored Line per Condition)
-        # ---------------------------------------------------------------------
-        ax_psth = fig.add_subplot(gs[3, col_idx], sharex=ax_pos)
-        for b_idx, ds in datasets_by_br.items():
-            idx_tgt = np.flatnonzero(ds.target_labels == tgt_letter)
-            if len(idx_tgt) == 0:
-                continue
-            c_col = cond_colors.get(b_idx, "#333333")
-            spk_list = ds.unit_spikes.get(unit_id, [])
-            rates = [smooth_spike_train(spk_list[tr], t_grid, sigma_ms=SIGMA_PSTH_MS) for tr in idx_tgt]
-            mat_rate = np.array(rates)
-            m_r = np.nanmean(mat_rate, axis=0)
-            s_r = np.nanstd(mat_rate, axis=0) / np.sqrt(max(len(mat_rate), 1))
-
-            blank_win = ds.blank_win_ms
-            if blank_win is not None:
-                b0, b1 = blank_win
-                mask_b = (t_grid >= b0) & (t_grid <= b1)
-                m_r_plot = np.copy(m_r)
-                s_r_plot = np.copy(s_r)
-                m_r_plot[mask_b] = np.nan
-                s_r_plot[mask_b] = np.nan
-                lbl = f"BR {b_idx:03d}: {ds.stim_dur_ms:.0f}ms stim (n={len(idx_tgt)})"
-                ax_psth.axvspan(b0, b1, color="gray", alpha=0.18, zorder=2)
-            else:
-                m_r_plot = m_r
-                s_r_plot = s_r
-                lbl = f"BR {b_idx:03d}: Control (n={len(idx_tgt)})"
-
-            ax_psth.plot(t_grid, m_r_plot, color=c_col, lw=2.4, label=lbl)
-            ax_psth.fill_between(t_grid, m_r_plot - s_r_plot, m_r_plot + s_r_plot, color=c_col, alpha=0.15)
-
-            # Search peak outside blanking
-            search_mask = (t_grid >= -150.0) & (t_grid <= 450.0)
-            if blank_win is not None:
-                search_mask = search_mask & ((t_grid < b0) | (t_grid > b1))
-            if np.any(search_mask):
-                sub_t = t_grid[search_mask]
-                sub_p = m_r[search_mask]
-                if np.any(np.isfinite(sub_p)):
-                    pk_idx = np.nanargmax(sub_p)
-                    pk_t = float(sub_t[pk_idx])
-                    pk_val = float(sub_p[pk_idx])
-                    ax_psth.scatter(pk_t, pk_val, marker="o", s=50, color=c_col, edgecolors="black", lw=0.8, zorder=6)
-
-        ax_psth.axvspan(BASELINE_WIN_MS[0], BASELINE_WIN_MS[1], color="gray", alpha=0.10, label="Baseline Rest")
-        ax_psth.axvline(0, color="red", ls="--", lw=1.5)
-        ax_psth.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_psth.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_psth.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_psth.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
-
-        ax_psth.set_xlim(WIN_PLOT_MS)
-        ax_psth.set_ylim(0, max_fr)
-        ax_psth.set_title(f"4. Instantaneous Firing Rate (Mean ± SEM in Hz) | {tgt_name}", fontsize=12, fontweight="bold", pad=8)
-        if is_first_col:
-            ax_psth.set_ylabel("Firing Rate (Hz)", fontsize=11, fontweight="bold")
-        ax_psth.set_xlabel("Time from IR Beam Crossing (ms)", fontsize=11, fontweight="bold")
-        ax_psth.legend(loc="upper left", frameon=False, fontsize=8.0, ncol=1 if len(datasets_by_br) <= 4 else 2)
-        ax_psth.grid(True, linestyle=":", alpha=0.4)
-
-
-def plot_inta_multi_condition_comparison(
-    datasets_by_br: Dict[int, IntAReachingDataset],
-    unit_id: int,
-    out_dir: Path,
-    cond_colors: Dict[int, str],
-) -> None:
-    """
-    Generate unified multi-condition comparison profiles for a single unit across all conditions:
-      1. target_A/IntA_unit_{unit_id:03d}_multi_condition_TargetA.png
-      2. target_B/IntA_unit_{unit_id:03d}_multi_condition_TargetB.png
-      3. comparison_A_vs_B/IntA_unit_{unit_id:03d}_multi_condition_TargetA_vs_TargetB.png
-    Each with 4 staggered rows:
-      - Row 1: Forward Hand Position (Norm 0-1) [separate colored line per condition]
-      - Row 2: Instantaneous Speed (cm/s) [separate colored line per condition]
-      - Row 3: Spike Raster [separated trial blocks by condition, horizontal dividers, condition blanking shaded]
-      - Row 4: Firing Rate PSTH [separate colored line per condition, NaN during condition blanking]
-    """
-    if not datasets_by_br:
-        return
-
-    # Check presence of trials for Target A and Target B
-    n_tr_A = sum(int(np.sum(ds.target_labels == "A")) for ds in datasets_by_br.values())
-    n_tr_B = sum(int(np.sum(ds.target_labels == "B")) for ds in datasets_by_br.values())
-    has_A = (n_tr_A > 0)
-    has_B = (n_tr_B > 0)
-    has_both = (has_A and has_B)
-
-    if not has_A and not has_B:
-        return
-
-    # Metadata from first dataset
-    first_ds = next(iter(datasets_by_br.values()))
-    monkey_name = first_ds.monkey
-    session_ref = first_ds.session_name
-    unit_type_str = "Spike-Sorted Single Unit" if any(ds.is_sorted for ds in datasets_by_br.values()) else "Channel Contact MUA"
-
-    # Kinematic landmarks across datasets
-    med_t_peak_accel = float(np.nanmedian([ds.kinematics.get("median_t_peak_accel", 60.0) for ds in datasets_by_br.values()]))
-    med_t_peak_spd   = float(np.nanmedian([ds.kinematics.get("median_t_peak_speed", 120.0) for ds in datasets_by_br.values()]))
-    med_t_peak_decel = float(np.nanmedian([ds.kinematics.get("median_t_peak_decel", 220.0) for ds in datasets_by_br.values()]))
-    med_t_endpoint   = float(np.nanmedian([ds.kinematics.get("median_t_endpoint", 350.0) for ds in datasets_by_br.values()]))
-
-    # Global max speed
-    all_spds = [ds.kinematics.get("speed") for ds in datasets_by_br.values() if ds.kinematics.get("speed") is not None]
-    if all_spds:
-        concat_spd = np.concatenate([s.ravel() for s in all_spds if s.size > 0])
-        max_spd = float(np.nanpercentile(concat_spd, 99)) * 1.15 if concat_spd.size > 0 else 0.05
-    else:
-        max_spd = 0.05
-    max_spd = max(max_spd, 0.02)
-
-    # Global max firing rate for this unit across all conditions & targets
-    t_grid = np.arange(WIN_PLOT_MS[0], WIN_PLOT_MS[1] + 1.0, BIN_PSTH_MS)
-    max_fr_val = 15.0
-    for ds in datasets_by_br.values():
-        spk_list = ds.unit_spikes.get(unit_id, [])
-        for tgt_letter in ["A", "B"]:
-            idx = np.flatnonzero(ds.target_labels == tgt_letter)
-            if len(idx) > 0:
-                rates = [smooth_spike_train(spk_list[tr], t_grid, sigma_ms=SIGMA_PSTH_MS) for tr in idx]
-                m_r = np.nanmean(rates, axis=0)
-                if np.any(np.isfinite(m_r)):
-                    max_fr_val = max(max_fr_val, float(np.nanmax(m_r)) * 1.35)
-    max_fr = max(max_fr_val, 15.0)
-
-    # Subdirectories
-    target_a_dir = out_dir / "target_A"
-    target_b_dir = out_dir / "target_B"
-    comp_dir = out_dir / "comparison_A_vs_B"
-
-    # Condition summary tag for header
-    cond_tags = ", ".join([f"BR {b:03d}" for b in datasets_by_br.keys()])
-
-    # 1. DEDICATED TARGET A COMPARISON FIGURE
-    if has_A:
-        target_a_dir.mkdir(parents=True, exist_ok=True)
-        fig_h = max(13.0, 10.0 + 0.06 * n_tr_A)
-        fig_A = plt.figure(figsize=(10.5, fig_h))
-        gs_A = gridspec.GridSpec(4, 1, height_ratios=[1.0, 1.0, max(1.5, 0.05 * n_tr_A), 1.2], hspace=0.35)
-        _render_multi_condition_target_columns_4row(
-            fig_A, gs_A, [("Target A", "A", 0)],
-            datasets_by_br, cond_colors, unit_id,
-            med_t_peak_accel, med_t_peak_spd, med_t_peak_decel, med_t_endpoint,
-            max_spd, max_fr, t_grid,
+    # 2. SINGLE-TARGET FALLBACK WHEN ONLY TARGET A OR ONLY TARGET B EXISTS
+    elif n_A > 0 or n_B > 0:
+        tgt_only = "A" if n_A > 0 else "B"
+        idx_only = idx_A if n_A > 0 else idx_B
+        mat_only = mat_A if n_A > 0 else mat_B
+        n_only = n_A if n_A > 0 else n_B
+        fig_single = plt.figure(figsize=(11.5, 16.0))
+        outer_s = gridspec.GridSpec(2, 1, height_ratios=[0.95, 4.6], hspace=0.22, top=0.90)
+        gs_top_s = gridspec.GridSpecFromSubplotSpec(1, 2, subplot_spec=outer_s[0], wspace=0.26)
+        gs_s = gridspec.GridSpecFromSubplotSpec(4, 1, subplot_spec=outer_s[1], height_ratios=[1.0, 1.0, 1.4, 1.2], hspace=0.35)
+        _render_unit_ephys_strip(fig_single, gs_top_s, dataset, unit_id, trial_spikes)
+        _render_target_columns_4row(
+            fig_single, gs_s, [(f"Target {tgt_only}", idx_only, mat_only, COLORS[tgt_only], 0)],
+            dataset, trial_spikes, med_t_peak_spd, med_t_endpoint, max_spd, max_fr,
+            t_grid, search_mask, sub_t, unit_stats=unit_stats,
         )
-        fig_A.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [Multi-Condition Comparison]\n"
-            f"Conditions: {cond_tags} | Monkey: {monkey_name}\n"
-            f"Centered on IR Beam Crossing (t = 0 ms) | Target A ({n_tr_A} Total Reaches across {len(datasets_by_br)} Conditions)",
-            fontsize=13, fontweight="bold", y=0.995,
+        fig_single.suptitle(
+            f"{reg_full} | {unit_type_str} {unit_id:03d} [{br_tag}]{badge_str}\n"
+            f"Condition: {dataset.condition_label} | Monkey: {dataset.monkey}\n"
+            f"Centered on IR Beam Crossing (t = 0 ms) | Target {tgt_only} (n = {n_only} Reaches)",
+            fontsize=13, fontweight="bold", y=0.975,
         )
-        tgt_a_out = target_a_dir / f"IntA_unit_{unit_id:03d}_multi_condition_TargetA.png"
-        fig_A.savefig(tgt_a_out, dpi=200, bbox_inches="tight")
-        plt.close(fig_A)
+        tgt_out = base_dir / f"{reg_lbl}_unit_{unit_id:03d}_{br_tag}_Target{tgt_only}.png"
+        fig_single.savefig(tgt_out, dpi=200, bbox_inches="tight")
+        plt.close(fig_single)
 
-    # 2. DEDICATED TARGET B COMPARISON FIGURE
-    if has_B:
-        target_b_dir.mkdir(parents=True, exist_ok=True)
-        fig_h = max(13.0, 10.0 + 0.06 * n_tr_B)
-        fig_B = plt.figure(figsize=(10.5, fig_h))
-        gs_B = gridspec.GridSpec(4, 1, height_ratios=[1.0, 1.0, max(1.5, 0.05 * n_tr_B), 1.2], hspace=0.35)
-        _render_multi_condition_target_columns_4row(
-            fig_B, gs_B, [("Target B", "B", 0)],
-            datasets_by_br, cond_colors, unit_id,
-            med_t_peak_accel, med_t_peak_spd, med_t_peak_decel, med_t_endpoint,
-            max_spd, max_fr, t_grid,
-        )
-        fig_B.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [Multi-Condition Comparison]\n"
-            f"Conditions: {cond_tags} | Monkey: {monkey_name}\n"
-            f"Centered on IR Beam Crossing (t = 0 ms) | Target B ({n_tr_B} Total Reaches across {len(datasets_by_br)} Conditions)",
-            fontsize=13, fontweight="bold", y=0.995,
-        )
-        tgt_b_out = target_b_dir / f"IntA_unit_{unit_id:03d}_multi_condition_TargetB.png"
-        fig_B.savefig(tgt_b_out, dpi=200, bbox_inches="tight")
-        plt.close(fig_B)
+    print(f"  [saved] {reg_lbl}_unit_{unit_id:03d}_{br_tag}")
 
-    # 3. SIDE-BY-SIDE TARGET A vs TARGET B COMPARISON FIGURE
-    if has_both:
-        comp_dir.mkdir(parents=True, exist_ok=True)
-        n_tr_max = max(n_tr_A, n_tr_B)
-        fig_h = max(13.0, 10.0 + 0.06 * n_tr_max)
-        fig_comp = plt.figure(figsize=(18, fig_h))
-        gs_comp = gridspec.GridSpec(4, 2, height_ratios=[1.0, 1.0, max(1.5, 0.05 * n_tr_max), 1.2], hspace=0.35, wspace=0.22)
-        configs = [("Target A", "A", 0), ("Target B", "B", 1)]
-        _render_multi_condition_target_columns_4row(
-            fig_comp, gs_comp, configs,
-            datasets_by_br, cond_colors, unit_id,
-            med_t_peak_accel, med_t_peak_spd, med_t_peak_decel, med_t_endpoint,
-            max_spd, max_fr, t_grid,
-        )
-        fig_comp.suptitle(
-            f"Anterior Interposed Nucleus (IntA) | {unit_type_str} {unit_id:03d} [Multi-Condition Comparison]\n"
-            f"Conditions: {cond_tags} | Monkey: {monkey_name}\n"
-            f"Centered on IR Beam Crossing (t = 0 ms) | Target A (n = {n_tr_A}) vs Target B (n = {n_tr_B}) across {len(datasets_by_br)} Conditions",
-            fontsize=14, fontweight="bold", y=0.995,
-        )
-        comp_out = comp_dir / f"IntA_unit_{unit_id:03d}_multi_condition_TargetA_vs_TargetB.png"
-        fig_comp.savefig(comp_out, dpi=200, bbox_inches="tight")
-        plt.close(fig_comp)
 
-    print(f"  [saved] IntA_unit_{unit_id:03d} [multi-condition comparison]")
 # =============================================================================
 # 4. FIGURE 2: PEAK FIRING TIME & POPULATION LATENCY DIAGRAM
 # =============================================================================
 def compute_inta_population_modulation_stats(dataset: IntAReachingDataset) -> pd.DataFrame:
     """
     Quantifies peak firing latency and reach modulation across all recorded IntA single units:
-      - Aligned to IR Beam Crossing (t = 0 ms)
-      - Peak firing time t_peak_ms determined in reach movement window [-150, 450] ms
-      - Classified into functional reach phases relative to Peak Speed and Endpoint
-      - Paired Wilcoxon signed-rank test across trials (baseline [-500, -200] ms vs reach [-50, 350] ms)
-      - Directional tuning test (Target A vs Target B)
+      - Aligned to IR Beam Crossing (t = 0 ms).
+      - Reaching epoch: [-200 ms, reach_endpoint] for each individual condition.
+      - Non-reaching / baseline epoch: [-800 ms, -650 ms] (excluding reach preparation).
+      - Modulation Index (MI) = (FR_reach - FR_non_reach) / (FR_reach + FR_non_reach).
+      - Reaching units classified with MI > 0.10:
+          * Batch 1: 'reach_modulated' (MI > 0.10)
+          * Batch 2: 'non_reach_modulated' (MI <= 0.10)
+      - Peak firing time t_peak_ms determined in reach movement window [-150, 450] ms.
+      - Classified into functional reach phases relative to Peak Speed and Endpoint.
+      - Paired Wilcoxon signed-rank test across trials (non-reach vs reach).
+      - Directional tuning test (Target A vs Target B).
     """
     records = []
-    base_dur_s = (BASELINE_WIN_MS[1] - BASELINE_WIN_MS[0]) / 1000.0
-    reach_dur_s = (REACH_WIN_MS[1] - REACH_WIN_MS[0]) / 1000.0
 
-    med_t_peak_spd = dataset.kinematics.get("median_t_peak_speed", 120.0)
-    med_t_endpoint = dataset.kinematics.get("median_t_endpoint", 350.0)
+    # Reaching window landmarks for each individual target
+    t_end_A = dataset.get_landmarks("A")[3]
+    t_end_B = dataset.get_landmarks("B")[3]
+    med_t_peak_spd_A = dataset.get_landmarks("A")[1]
+    med_t_peak_spd_B = dataset.get_landmarks("B")[1]
+    med_t_peak_spd = float(dataset.kinematics.get("median_t_peak_speed", 120.0))
+    med_t_endpoint = float(dataset.kinematics.get("median_t_endpoint", 350.0))
+    reach_start_ms = REACH_START_MS  # -200.0 ms
+
+    # Non-reaching baseline window (excluding reach preparation: -800 to -650 ms)
+    non_reach_start_ms = NON_REACH_WIN_MS[0]  # -800.0 ms
+    non_reach_end_ms = NON_REACH_WIN_MS[1]    # -650.0 ms
+    non_reach_dur_s = (non_reach_end_ms - non_reach_start_ms) / 1000.0  # 0.15 s
+
+    # Base dur compat (for [-800, -650] ms reference)
+    base_dur_compat_s = (BASELINE_WIN_MS[1] - BASELINE_WIN_MS[0]) / 1000.0
+
+    # Calculate effective reaching duration accounting for any stim blanking overlap per target
+    blank_win = dataset.blank_win_ms
+    b0, b1 = blank_win if blank_win is not None else (None, None)
+
+    def _calc_reach_dur(end_ms: float) -> float:
+        raw_s = (end_ms - reach_start_ms) / 1000.0
+        if blank_win is not None:
+            ov_start = max(reach_start_ms, b0)
+            ov_end = min(end_ms, b1)
+            ov_dur_s = max(0.0, (ov_end - ov_start) / 1000.0)
+            return max(raw_s - ov_dur_s, 0.01)
+        return max(raw_s, 0.01)
+
+    reach_dur_A_s = _calc_reach_dur(t_end_A)
+    reach_dur_B_s = _calc_reach_dur(t_end_B)
+    reach_dur_s = _calc_reach_dur(med_t_endpoint)
 
     t_grid = np.arange(WIN_PLOT_MS[0], WIN_PLOT_MS[1] + 1.0, BIN_PSTH_MS)
 
@@ -1619,47 +2142,79 @@ def compute_inta_population_modulation_stats(dataset: IntAReachingDataset) -> pd
         if len(spikes) == 0:
             continue
 
-        base_rates = []
+        non_reach_rates = []
         reach_rates = []
-        reach_rates_A = []
-        reach_rates_B = []
+        base_compat_rates = []
+        reach_rates_A, non_reach_rates_A = [], []
+        reach_rates_B, non_reach_rates_B = [], []
         trial_psths = []
+        psths_A = []
+        psths_B = []
 
         for tr in range(dataset.n_trials):
             spks = np.asarray(spikes[tr], float) if tr < len(spikes) else np.zeros(0, float)
             target = dataset.target_labels[tr]
+            t_end_tr = t_end_A if target == "A" else t_end_B
+            reach_dur_tr_s = reach_dur_A_s if target == "A" else reach_dur_B_s
 
-            b_cnt = np.sum((spks >= BASELINE_WIN_MS[0]) & (spks <= BASELINE_WIN_MS[1]))
-            r_cnt = np.sum((spks >= REACH_WIN_MS[0]) & (spks <= REACH_WIN_MS[1]))
+            # Non-reaching / baseline count [-800, -200] ms
+            nr_cnt = np.sum((spks >= non_reach_start_ms) & (spks < non_reach_end_ms))
+            r_nr = nr_cnt / non_reach_dur_s
 
-            r_b = b_cnt / base_dur_s
-            r_m = r_cnt / reach_dur_s
+            # Reaching count [-200, t_end_tr], excluding stim blanking if applicable
+            if blank_win is not None:
+                r_in = (spks >= reach_start_ms) & (spks <= t_end_tr) & ((spks < b0) | (spks > b1))
+            else:
+                r_in = (spks >= reach_start_ms) & (spks <= t_end_tr)
+            r_cnt = np.sum(r_in)
+            r_m = r_cnt / reach_dur_tr_s
 
-            base_rates.append(r_b)
+            # Backward-compatible baseline [-800, -650] ms
+            bc_cnt = np.sum((spks >= BASELINE_WIN_MS[0]) & (spks <= BASELINE_WIN_MS[1]))
+            r_bc = bc_cnt / base_dur_compat_s
+
+            non_reach_rates.append(r_nr)
             reach_rates.append(r_m)
+            base_compat_rates.append(r_bc)
+
+            tr_psth = smooth_spike_train(spks, t_grid, sigma_ms=SIGMA_PSTH_MS)
+            trial_psths.append(tr_psth)
+
             if target == "A":
                 reach_rates_A.append(r_m)
+                non_reach_rates_A.append(r_nr)
+                psths_A.append(tr_psth)
             else:
                 reach_rates_B.append(r_m)
+                non_reach_rates_B.append(r_nr)
+                psths_B.append(tr_psth)
 
-            trial_psths.append(smooth_spike_train(spks, t_grid, sigma_ms=SIGMA_PSTH_MS))
-
-        base_rates = np.array(base_rates)
+        non_reach_rates = np.array(non_reach_rates)
         reach_rates = np.array(reach_rates)
-        reach_rates_A = np.array(reach_rates_A)
-        reach_rates_B = np.array(reach_rates_B)
+        base_compat_rates = np.array(base_compat_rates)
 
-        mean_base  = float(np.mean(base_rates)) if len(base_rates) > 0 else 0.0
+        mean_non_reach = float(np.mean(non_reach_rates)) if len(non_reach_rates) > 0 else 0.0
         mean_reach = float(np.mean(reach_rates)) if len(reach_rates) > 0 else 0.0
+        mean_base = float(np.mean(base_compat_rates)) if len(base_compat_rates) > 0 else 0.0
+
         mean_reach_A = float(np.mean(reach_rates_A)) if len(reach_rates_A) > 0 else np.nan
+        mean_nr_A = float(np.mean(non_reach_rates_A)) if len(non_reach_rates_A) > 0 else np.nan
         mean_reach_B = float(np.mean(reach_rates_B)) if len(reach_rates_B) > 0 else np.nan
+        mean_nr_B = float(np.mean(non_reach_rates_B)) if len(non_reach_rates_B) > 0 else np.nan
+
+        # Modulation Index: (Reach - Non-Reach) / (Reach + Non-Reach)
+        mi = (mean_reach - mean_non_reach) / (mean_reach + mean_non_reach + 1e-6)
+        is_reach = bool(mi > REACH_MODULATION_THRESHOLD)
+        batch = "reach_modulated" if is_reach else "non_reach_modulated"
+
+        # Target-specific MI
+        mi_A = (mean_reach_A - mean_nr_A) / (mean_reach_A + mean_nr_A + 1e-6) if not np.isnan(mean_reach_A) else np.nan
+        mi_B = (mean_reach_B - mean_nr_B) / (mean_reach_B + mean_nr_B + 1e-6) if not np.isnan(mean_reach_B) else np.nan
 
         # Mean PSTH to find peak firing time
         mean_psth = np.nanmean(trial_psths, axis=0) if len(trial_psths) > 0 else np.zeros_like(t_grid)
-        blank_win = dataset.blank_win_ms
         search_mask = (t_grid >= -150.0) & (t_grid <= 450.0)
         if blank_win is not None:
-            b0, b1 = blank_win
             search_mask = search_mask & ((t_grid < b0) | (t_grid > b1))
         if np.any(search_mask):
             sub_t = t_grid[search_mask]
@@ -1671,6 +2226,21 @@ def compute_inta_population_modulation_stats(dataset: IntAReachingDataset) -> pd
             t_peak = 0.0
             peak_val = mean_reach
 
+        # Target-specific peak latencies
+        def _calc_sub_peak(p_list):
+            if len(p_list) == 0:
+                return 0.0, 0.0
+            m = np.nanmean(p_list, axis=0)
+            if np.any(search_mask):
+                st = t_grid[search_mask]
+                sp = m[search_mask]
+                idx = np.argmax(sp)
+                return float(st[idx]), float(sp[idx])
+            return 0.0, float(np.nanmax(m))
+
+        t_peak_A, peak_val_A = _calc_sub_peak(psths_A)
+        t_peak_B, peak_val_B = _calc_sub_peak(psths_B)
+
         # Functional reach phase classification
         if t_peak < 0.0:
             phase = "Pre-Crossing"
@@ -1681,19 +2251,19 @@ def compute_inta_population_modulation_stats(dataset: IntAReachingDataset) -> pd
         else:
             phase = "Post-Touch / Endpoint"
 
-        # Paired Wilcoxon signed-rank test
-        diff = reach_rates - base_rates
+        # Paired Wilcoxon signed-rank test across trials (non-reach vs reach)
+        diff = reach_rates - non_reach_rates
         if np.all(diff == 0) or len(diff) < 5:
             p_val = 1.0
         else:
             try:
-                _, p_val = stats.wilcoxon(reach_rates, base_rates, alternative="two-sided")
+                _, p_val = stats.wilcoxon(reach_rates, non_reach_rates, alternative="two-sided")
             except Exception:
                 p_val = 1.0
 
         is_sig = (p_val < 0.05)
         if is_sig:
-            cat = "Facilitated" if (mean_reach > mean_base) else "Suppressed"
+            cat = "Facilitated" if (mean_reach > mean_non_reach) else "Suppressed"
         else:
             cat = "Unmodulated"
 
@@ -1707,22 +2277,35 @@ def compute_inta_population_modulation_stats(dataset: IntAReachingDataset) -> pd
             p_dir = 1.0
         is_dir = (p_dir < 0.05)
 
-        # Modulation Index: (Reach - Base) / (Reach + Base)
-        mi = (mean_reach - mean_base) / (mean_reach + mean_base + 1e-6)
-
         records.append({
             "unit_id": uid,
-            "mean_baseline_hz": mean_base,
+            "modulation_batch": batch,
+            "is_reach_modulated": is_reach,
+            "reach_modulation_index": mi,
+            "modulation_index": mi,
             "mean_reach_hz": mean_reach,
+            "mean_non_reach_hz": mean_non_reach,
+            "delta_hz": mean_reach - mean_non_reach,
+            "reach_window_ms": f"[{reach_start_ms:.1f}, {med_t_endpoint:.1f}]",
+            "non_reach_window_ms": f"[{non_reach_start_ms:.1f}, {non_reach_end_ms:.1f}]",
             "mean_reach_A_hz": mean_reach_A,
+            "mean_non_reach_A_hz": mean_nr_A,
+            "mi_target_A": mi_A,
             "mean_reach_B_hz": mean_reach_B,
+            "mean_non_reach_B_hz": mean_nr_B,
+            "mi_target_B": mi_B,
+            "mean_baseline_hz": mean_base,
             "peak_fr_hz": peak_val,
             "t_peak_ms": t_peak,
+            "t_peak_A_ms": t_peak_A,
+            "peak_fr_A_hz": peak_val_A,
+            "t_peak_B_ms": t_peak_B,
+            "peak_fr_B_hz": peak_val_B,
+            "t_endpoint_A_ms": t_end_A,
+            "t_endpoint_B_ms": t_end_B,
             "reach_phase": phase,
-            "delta_hz": mean_reach - mean_base,
-            "modulation_index": mi,
-            "p_val_modulation": p_val,
             "category": cat,
+            "p_val_modulation": p_val,
             "p_val_direction": p_dir,
             "is_directional": is_dir,
             "is_sorted": dataset.is_sorted,
@@ -1737,20 +2320,46 @@ def plot_inta_population_firing_rate_heatmap(
     out_path: Path,
     time_window_ms: Tuple[float, float] = (-500.0, 500.0),
     baseline_window_ms: Tuple[float, float] = (-800.0, -650.0),
-    cmap: str = "RdBu_r",
-    z_score: bool = True,
+    cmap: Optional[str] = None,
+    z_score: Optional[bool] = None,
+    metric_mode: Optional[str] = None,
     bin_ms: float = 10.0,
     sigma_ms: float = 25.0,
+    df_stats: Optional[pd.DataFrame] = None,
+    filter_batch: Optional[str] = None,
 ) -> None:
     """
     Figure: Population Firing Rate Heatmap of IntA Single Units Over Time (-500 to 500 ms).
-    - Pre-reach baseline reference: [-800, -650] ms (matching plot_firing_rates.py).
-    - Rows (units) sorted chronologically by response peak latency.
-    - Colormap: RdBu_r (0 baseline centered at white; red = excitation, blue = suppression).
-    - Includes aligned kinematic reach speed on top and landmark timing lines.
+    - Supports 3 display modes controlled by `metric_mode` / global `HEATMAP_METRIC_MODE`:
+        * 'normalized_fr': Min-max normalized firing rate [0, 1] per unit (GnBu colormap)
+        * 'z_score': Modulated z-score (std) relative to mean (RdBu_r colormap)
+        * 'delta_fr': Baseline-subtracted Δ firing rate in Hz (RdBu_r colormap)
+    - Partitions units into Reach-Modulated (MI > 0.10) vs Non-Reach-Modulated (MI <= 0.10).
+    - Within each batch, rows (units) sorted chronologically by response peak latency.
+    - Includes aligned kinematic position and speed on top and landmark timing lines.
     - Handles Target A, Target B, and Combined reaching conditions.
     """
     if dataset is None or len(dataset.unit_ids) == 0 or dataset.n_trials == 0:
+        return
+
+    if metric_mode is not None:
+        active_mode = str(metric_mode).strip().lower()
+    elif z_score is not None:
+        active_mode = "z_score" if z_score else "delta_fr"
+    else:
+        active_mode = str(HEATMAP_METRIC_MODE).strip().lower()
+    if active_mode not in ("normalized_fr", "z_score", "delta_fr"):
+        active_mode = "normalized_fr"
+
+    if cmap is None:
+        cmap = "GnBu" if active_mode == "normalized_fr" else "RdBu_r"
+
+    if df_stats is None:
+        df_stats = compute_inta_population_modulation_stats(dataset)
+
+    uid_to_stats = {int(r["unit_id"]): r for _, r in df_stats.iterrows()}
+    all_uids = [u for u in dataset.unit_ids if u in uid_to_stats]
+    if len(all_uids) == 0:
         return
 
     # Evaluation time grid for Gaussian smoothing and baseline reference
@@ -1767,231 +2376,599 @@ def plot_inta_population_firing_rate_heatmap(
     n_A, n_B = len(idx_A), len(idx_B)
     has_both = (n_A > 0 and n_B > 0)
 
-    # Compute baseline-subtracted firing rates for each unit
-    all_unit_deltas_A = []
-    all_unit_deltas_B = []
-    all_unit_deltas_all = []
+    # Compute raw firing rates and baseline-subtracted firing rates for each unit in all_uids
+    all_unit_fr_A, all_unit_fr_B, all_unit_fr_all = [], [], []
+    all_unit_deltas_A, all_unit_deltas_B, all_unit_deltas_all = [], [], []
 
-    for uid in dataset.unit_ids:
+    for uid in all_uids:
         spk_list = dataset.unit_spikes.get(uid, [])
+        tr_frs = []
         tr_deltas = []
         for tr in range(dataset.n_trials):
             spk = spk_list[tr] if tr < len(spk_list) else np.zeros(0, float)
             fr = smooth_spike_train(spk, t_grid_full, sigma_ms=sigma_ms)
             b_val = np.nanmean(fr[base_mask]) if np.any(base_mask) else 0.0
+            tr_frs.append(fr)
             tr_deltas.append(fr - b_val)
+        tr_frs = np.array(tr_frs)        # (n_trials, n_eval)
         tr_deltas = np.array(tr_deltas)  # (n_trials, n_eval)
 
         # Average per target
         if n_A > 0:
+            all_unit_fr_A.append(np.nanmean(tr_frs[idx_A], axis=0)[plot_mask])
             all_unit_deltas_A.append(np.nanmean(tr_deltas[idx_A], axis=0)[plot_mask])
         if n_B > 0:
+            all_unit_fr_B.append(np.nanmean(tr_frs[idx_B], axis=0)[plot_mask])
             all_unit_deltas_B.append(np.nanmean(tr_deltas[idx_B], axis=0)[plot_mask])
+        all_unit_fr_all.append(np.nanmean(tr_frs, axis=0)[plot_mask])
         all_unit_deltas_all.append(np.nanmean(tr_deltas, axis=0)[plot_mask])
 
-    mat_all = np.array(all_unit_deltas_all)  # (n_units, n_time_plot)
-    mat_A = np.array(all_unit_deltas_A) if n_A > 0 else mat_all
-    mat_B = np.array(all_unit_deltas_B) if n_B > 0 else mat_all
-    n_units = len(dataset.unit_ids)
+    fr_all_raw = np.array(all_unit_fr_all)
+    fr_A_raw = np.array(all_unit_fr_A) if n_A > 0 else fr_all_raw
+    fr_B_raw = np.array(all_unit_fr_B) if n_B > 0 else fr_all_raw
+
+    mat_all_raw = np.array(all_unit_deltas_all)  # (n_uids, n_time_plot)
+    mat_A_raw = np.array(all_unit_deltas_A) if n_A > 0 else mat_all_raw
+    mat_B_raw = np.array(all_unit_deltas_B) if n_B > 0 else mat_all_raw
 
     blank_win = dataset.blank_win_ms
     b0, b1 = blank_win if blank_win is not None else (None, None)
 
-    # Sort units by peak response latency in reach epoch [-200, 400] ms based on Target A
+    # Peak search mask in reach epoch [-200, 400] ms
     search_m = (t_plot >= -200.0) & (t_plot <= 400.0)
     if blank_win is not None:
         search_m = search_m & ((t_plot < b0) | (t_plot > b1))
-    sort_base = mat_A if (n_A > 0 and mat_A.shape[0] > 0) else mat_all
+    if not np.any(search_m):
+        search_m = (t_plot >= -200.0) & (t_plot <= 400.0)
+
+    # Find peak latency for Target A
+    sort_base_A = mat_A_raw if (n_A > 0 and mat_A_raw.shape[0] > 0) else mat_all_raw
     if np.any(search_m):
-        peak_idx = np.argmax(sort_base[:, search_m], axis=1)
-        peak_times = t_plot[search_m][peak_idx]
+        peak_idx_A = np.argmax(sort_base_A[:, search_m], axis=1)
+        all_peak_times_A = t_plot[search_m][peak_idx_A]
     else:
-        peak_idx = np.argmax(sort_base, axis=1)
-        peak_times = t_plot[peak_idx]
-    sort_order = np.argsort(peak_times, kind="stable")
+        peak_idx_A = np.argmax(sort_base_A, axis=1)
+        all_peak_times_A = t_plot[peak_idx_A]
+    uid_to_peak_time_A = {all_uids[i]: all_peak_times_A[i] for i in range(len(all_uids))}
 
-    mat_all = mat_all[sort_order]
-    if n_A > 0:
-        mat_A = mat_A[sort_order]
-    if n_B > 0:
-        mat_B = mat_B[sort_order]
-    sorted_uids = [dataset.unit_ids[i] for i in sort_order]
+    # Find peak latency for Target B
+    sort_base_B = mat_B_raw if (n_B > 0 and mat_B_raw.shape[0] > 0) else mat_all_raw
+    if np.any(search_m):
+        peak_idx_B = np.argmax(sort_base_B[:, search_m], axis=1)
+        all_peak_times_B = t_plot[search_m][peak_idx_B]
+    else:
+        peak_idx_B = np.argmax(sort_base_B, axis=1)
+        all_peak_times_B = t_plot[peak_idx_B]
+    uid_to_peak_time_B = {all_uids[i]: all_peak_times_B[i] for i in range(len(all_uids))}
 
-    # Z-score or symmetric firing rate scale
-    if z_score:
-        def _zscore_mat(m):
-            mu = np.nanmean(m, axis=1, keepdims=True)
-            sig = np.clip(np.nanstd(m, axis=1, keepdims=True), 1e-3, None)
+    # Partition available units into Reach vs Non-Reach batches
+    reach_uids = [u for u in all_uids if uid_to_stats[u].get("is_reach_modulated", False)]
+    non_reach_uids = [u for u in all_uids if not uid_to_stats[u].get("is_reach_modulated", False)]
+
+    # Sort each batch chronologically by Target A peak latency
+    sorted_reach_uids_A = sorted(reach_uids, key=lambda u: uid_to_peak_time_A[u])
+    sorted_non_reach_uids_A = sorted(non_reach_uids, key=lambda u: uid_to_peak_time_A[u])
+
+    # Sort each batch chronologically by Target B peak latency
+    sorted_reach_uids_B = sorted(reach_uids, key=lambda u: uid_to_peak_time_B[u])
+    sorted_non_reach_uids_B = sorted(non_reach_uids, key=lambda u: uid_to_peak_time_B[u])
+
+    # Determine final unit ordering and batch boundary based on filter_batch
+    if filter_batch == "reach_modulated":
+        sorted_uids_A = sorted_reach_uids_A
+        sorted_uids_B = sorted_reach_uids_B
+        batch_boundary = None
+        title_batch_str = f"Reach-Modulated Units (MI > {REACH_MODULATION_THRESHOLD:.2f}, n = {len(sorted_uids_A)})"
+    elif filter_batch == "non_reach_modulated":
+        sorted_uids_A = sorted_non_reach_uids_A
+        sorted_uids_B = sorted_non_reach_uids_B
+        batch_boundary = None
+        title_batch_str = f"Non-Reach-Modulated Units (MI <= {REACH_MODULATION_THRESHOLD:.2f}, n = {len(sorted_uids_A)})"
+    else:
+        sorted_uids_A = sorted_reach_uids_A + sorted_non_reach_uids_A
+        sorted_uids_B = sorted_reach_uids_B + sorted_non_reach_uids_B
+        batch_boundary = len(sorted_reach_uids_A)
+        title_batch_str = f"Split into 2 Batches: Top = Reach-Modulated (n={len(sorted_reach_uids_A)}) | Bottom = Non-Reach (n={len(sorted_non_reach_uids_A)})"
+
+    if len(sorted_uids_A) == 0:
+        return
+
+    uid_to_idx = {u: i for i, u in enumerate(all_uids)}
+    ordered_indices_A = [uid_to_idx[u] for u in sorted_uids_A]
+    ordered_indices_B = [uid_to_idx[u] for u in sorted_uids_B]
+    n_units = len(sorted_uids_A)
+
+    blank_cols = ((t_plot >= b0) & (t_plot <= b1)) if blank_win is not None else None
+
+    # Normalized firing rate, modulated z-score, or delta firing rate scale
+    if active_mode == "normalized_fr":
+        def _minmax_joint(m_a: np.ndarray, m_b: np.ndarray, m_all: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+            out_a = np.zeros_like(m_a, dtype=float)
+            out_b = np.zeros_like(m_b, dtype=float)
+            out_all = np.zeros_like(m_all, dtype=float)
+            for row_i in range(m_all.shape[0]):
+                if has_both:
+                    va = m_a[row_i][~blank_cols] if blank_cols is not None else m_a[row_i]
+                    vb = m_b[row_i][~blank_cols] if blank_cols is not None else m_b[row_i]
+                    vals = np.concatenate([va, vb])
+                else:
+                    vals = m_all[row_i][~blank_cols] if blank_cols is not None else m_all[row_i]
+                fin = vals[np.isfinite(vals)]
+                if fin.size == 0:
+                    continue
+                r_min = float(np.min(fin))
+                r_max = float(np.max(fin))
+                denom = r_max - r_min
+                if denom > 1e-6:
+                    out_a[row_i] = (m_a[row_i] - r_min) / denom
+                    out_b[row_i] = (m_b[row_i] - r_min) / denom
+                    out_all[row_i] = (m_all[row_i] - r_min) / denom
+            return out_a, out_b, out_all
+
+        mat_A_disp_ordA, mat_B_disp_ordA, mat_all_disp_A = _minmax_joint(
+            fr_A_raw[ordered_indices_A], fr_B_raw[ordered_indices_A], fr_all_raw[ordered_indices_A]
+        )
+        mat_A_disp_ordB, mat_B_disp_ordB, mat_all_disp_B = _minmax_joint(
+            fr_A_raw[ordered_indices_B], fr_B_raw[ordered_indices_B], fr_all_raw[ordered_indices_B]
+        )
+        vmin, vmax = 0.0, 1.0
+        cb_label = "Normalized Firing Rate [0–1]"
+        metric_name = "Normalized Firing Rate"
+    elif active_mode == "z_score":
+        def _zscore_mat(m: np.ndarray) -> np.ndarray:
+            ref_m = m[:, ~blank_cols] if blank_cols is not None else m
+            mu = np.nanmean(ref_m, axis=1, keepdims=True)
+            sig = np.clip(np.nanstd(ref_m, axis=1, keepdims=True), 1e-3, None)
             return (m - mu) / sig
-        mat_all_disp = _zscore_mat(mat_all)
-        mat_A_disp = _zscore_mat(mat_A) if n_A > 0 else mat_all_disp
-        mat_B_disp = _zscore_mat(mat_B) if n_B > 0 else mat_all_disp
+
+        mat_all_disp_A = _zscore_mat(mat_all_raw[ordered_indices_A])
+        mat_A_disp_ordA = _zscore_mat(mat_A_raw[ordered_indices_A]) if n_A > 0 else mat_all_disp_A
+        mat_B_disp_ordA = _zscore_mat(mat_B_raw[ordered_indices_A]) if n_B > 0 else mat_all_disp_A
+
+        mat_all_disp_B = _zscore_mat(mat_all_raw[ordered_indices_B])
+        mat_A_disp_ordB = _zscore_mat(mat_A_raw[ordered_indices_B]) if n_A > 0 else mat_all_disp_B
+        mat_B_disp_ordB = _zscore_mat(mat_B_raw[ordered_indices_B]) if n_B > 0 else mat_all_disp_B
+
         vmin, vmax = -2.5, 2.5
         cb_label = "Modulation z-score (std)"
+        metric_name = "Normalized Modulation (z-score)"
     else:
-        vlim = float(np.nanpercentile(np.abs(np.concatenate([mat_A, mat_B] if has_both else [mat_all])), 98))
+        vlim = float(np.nanpercentile(np.abs(np.concatenate([mat_A_raw, mat_B_raw] if has_both else [mat_all_raw])), 98))
         vlim = max(vlim, 1.0)
         vmin, vmax = -vlim, vlim
-        cb_label = "Δ Firing Rate (Hz) vs [-800, -650] ms"
-        mat_all_disp = mat_all
-        mat_A_disp = mat_A
-        mat_B_disp = mat_B
+        cb_label = f"Δ Firing Rate (Hz) vs [{baseline_window_ms[0]:.0f}, {baseline_window_ms[1]:.0f}] ms"
+        metric_name = "Δ Firing Rate (Hz)"
 
-    if blank_win is not None:
-        blank_cols = (t_plot >= b0) & (t_plot <= b1)
-        mat_all_disp = np.copy(mat_all_disp)
-        mat_all_disp[:, blank_cols] = np.nan
-        if n_A > 0:
-            mat_A_disp = np.copy(mat_A_disp)
-            mat_A_disp[:, blank_cols] = np.nan
-        if n_B > 0:
-            mat_B_disp = np.copy(mat_B_disp)
-            mat_B_disp[:, blank_cols] = np.nan
+        mat_all_disp_A = mat_all_raw[ordered_indices_A]
+        mat_A_disp_ordA = mat_A_raw[ordered_indices_A] if n_A > 0 else mat_all_disp_A
+        mat_B_disp_ordA = mat_B_raw[ordered_indices_A] if n_B > 0 else mat_all_disp_A
 
-    # Landmarks & Kinematics
+        mat_all_disp_B = mat_all_raw[ordered_indices_B]
+        mat_A_disp_ordB = mat_A_raw[ordered_indices_B] if n_A > 0 else mat_all_disp_B
+        mat_B_disp_ordB = mat_B_raw[ordered_indices_B] if n_B > 0 else mat_all_disp_B
+
+    if blank_cols is not None:
+        for m in [mat_all_disp_A, mat_A_disp_ordA, mat_B_disp_ordA,
+                  mat_all_disp_B, mat_A_disp_ordB, mat_B_disp_ordB]:
+            m[:, blank_cols] = np.nan
+
+    # Target-specific Landmarks & Kinematics
     norm_pos_all = dataset.kinematics.get("norm_pos", dataset.kinematics.get("dist"))
     spd_all = dataset.kinematics.get("speed")
-    med_t_peak_accel = dataset.kinematics.get("median_t_peak_accel", 60.0)
-    med_t_peak_spd   = dataset.kinematics.get("median_t_peak_speed", 120.0)
-    med_t_peak_decel = dataset.kinematics.get("median_t_peak_decel", 220.0)
-    med_t_endpoint   = dataset.kinematics.get("median_t_endpoint", 350.0)
 
-    # Setup Figure (3 Rows: 1. Normalized Position, 2. Speed, 3. Firing Rate Heatmap)
-    if has_both:
-        cols_config = [
-            ("Target A (Left Reaches)", mat_A_disp, idx_A, COLORS.get("Target A", "#1f77b4")),
-            ("Target B (Right Reaches)", mat_B_disp, idx_B, COLORS.get("Target B", "#d95f02")),
-        ]
-        fig = plt.figure(figsize=(17, 12.0))
-        gs = gridspec.GridSpec(3, 2, height_ratios=[1.0, 1.0, 3.8], hspace=0.18, wspace=0.18,
-                               left=0.08, right=0.90, top=0.88, bottom=0.07)
-    else:
-        tgt_name = "Target A (Left Reach)" if n_A > 0 else ("Target B (Right Reach)" if n_B > 0 else "All Reaches")
-        col_color = COLORS.get("Target A" if n_A > 0 else "Target B", "#1f77b4")
-        disp_mat = mat_A_disp if n_A > 0 else (mat_B_disp if n_B > 0 else mat_all_disp)
-        tr_indices = idx_A if n_A > 0 else (idx_B if n_B > 0 else np.arange(dataset.n_trials))
-        cols_config = [(f"{tgt_name} (n = {len(tr_indices)})", disp_mat, tr_indices, col_color)]
-        fig = plt.figure(figsize=(11, 12.0))
-        gs = gridspec.GridSpec(3, 1, height_ratios=[1.0, 1.0, 3.8], hspace=0.18,
-                               left=0.11, right=0.88, top=0.88, bottom=0.07)
+    t_start_A = dataset.get_reach_start("A")
+    t_start_B = dataset.get_reach_start("B")
+    t_acc_A, t_spd_A, t_dec_A, t_end_A = dataset.get_landmarks("A")
+    t_acc_B, t_spd_B, t_dec_B, t_end_B = dataset.get_landmarks("B")
 
+    max_spd_pop = None
+    if spd_all is not None and spd_all.size > 0 and np.any(np.isfinite(spd_all)):
+        p99_pop = float(np.nanpercentile(spd_all, 99))
+        max_spd_pop = p99_pop * 1.15 if p99_pop > 0 else 120.0
+        if max_spd_pop > 1.0:
+            max_spd_pop = max(max_spd_pop, 50.0)
+        else:
+            max_spd_pop = max(max_spd_pop, 0.05)
+
+    # Upper-quartile (75th percentile) recruitment envelope across units in this batch:
+    # highlights moments where an active sub-ensemble (~top 25% of units) bursts simultaneously
+    # instead of letting quiet units average down localized peak activity.
+    def _pop_p75_only(mat: np.ndarray) -> np.ndarray:
+        if mat is None or mat.size == 0:
+            return np.full_like(t_plot, np.nan)
+        n_fin = np.sum(np.isfinite(mat), axis=0)
+        p_v = np.full(mat.shape[1], np.nan, dtype=float)
+        valid_cols = n_fin > 0
+        if np.any(valid_cols):
+            p_v[valid_cols] = np.nanpercentile(mat[:, valid_cols], 75, axis=0)
+        return p_v
+
+    pop_m_A = _pop_p75_only(mat_A_disp_ordA)
+    pop_m_B = _pop_p75_only(mat_B_disp_ordB)
+    pop_m_all = _pop_p75_only(mat_all_disp_A)
+
+    # Color scale for kinematic trace coloring: share heatmap vmin/vmax for z_score/delta_fr,
+    # or exact [vmin, vmax] = [0, 1] matching Normalized Firing Rate colorbar directly
+    pop_norm_obj = Normalize(vmin=vmin, vmax=vmax)
+
+    def _plot_colored_kin_trace(
+        ax: plt.Axes,
+        y_mean: np.ndarray,
+        y_sem: np.ndarray,
+        pop_m: np.ndarray,
+        label_str: str,
+        clip_zero: bool = False,
+    ) -> Optional[Line2D]:
+        """Plot Position or Speed trace colored directly by Mean Population Firing Rate (GnBu)."""
+        ax.set_facecolor("#f7f9fb")
+        tb = np.asarray(dataset.t_beh_ms, dtype=float)
+        fin_y = np.isfinite(y_mean)
+        if np.sum(fin_y) < 2:
+            return None
+
+        if np.any(np.isfinite(y_sem)):
+            lo_y = y_mean - np.nan_to_num(y_sem, nan=0.0)
+            hi_y = y_mean + np.nan_to_num(y_sem, nan=0.0)
+            if clip_zero:
+                lo_y = np.maximum(0.0, lo_y)
+            ax.fill_between(tb, lo_y, hi_y, where=fin_y, color="#778899", alpha=0.22, lw=0, zorder=2)
+
+        t_fine = np.arange(float(time_window_ms[0]), float(time_window_ms[1]) + 0.5, 2.0)
+        y_fine = np.interp(t_fine, tb[fin_y], y_mean[fin_y])
+
+        fin_p = np.isfinite(pop_m)
+        if np.sum(fin_p) >= 2:
+            p_fine = np.interp(t_fine, t_plot[fin_p], pop_m[fin_p])
+        else:
+            p_fine = np.zeros_like(t_fine)
+
+        mid_t = 0.5 * (t_fine[:-1] + t_fine[1:])
+        mid_p = 0.5 * (p_fine[:-1] + p_fine[1:])
+        in_blank = ((mid_t >= b0) & (mid_t <= b1)) if blank_win is not None else np.zeros(len(mid_t), dtype=bool)
+        active = ~in_blank
+
+        pts = np.column_stack([t_fine, y_fine]).reshape(-1, 1, 2)
+        segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+
+        if np.any(active):
+            lc_out = LineCollection(segs[active], colors="#222222", linewidths=5.2, capstyle="round", alpha=0.88, zorder=3)
+            ax.add_collection(lc_out)
+            lc = LineCollection(segs[active], cmap=cmap_obj, norm=pop_norm_obj, linewidths=3.4, capstyle="round", zorder=4)
+            lc.set_array(mid_p[active])
+            ax.add_collection(lc)
+        if np.any(in_blank):
+            lc_b = LineCollection(segs[in_blank], colors="#666666", linewidths=2.2, linestyles=":", alpha=0.85, zorder=3)
+            ax.add_collection(lc_b)
+
+        return Line2D([0], [0], color="#08589e", lw=3.2, label=label_str)
+
+    cmap_obj = plt.get_cmap(cmap).copy()
+    cmap_obj.set_bad(color="gray")
+
+    def _draw_col_landmarks(ax, t_start, t_acc, t_spd, t_dec, t_end, is_first_col=False, show_labels=False):
+        """Draws milestone timing lines and reach epoch shading strictly per-target."""
+        ax.axvspan(t_start, t_end, color="mediumseagreen", alpha=0.08)
+        if show_labels:
+            ax.axvline(t_start, color="gray", ls=":", lw=1.2, label=f"Reach Start ({t_start:.0f} ms)")
+            ax.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)" if blank_win is None else "Stim Onset (t=0)")
+            ax.axvline(t_acc, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({t_acc:.0f} ms)")
+            ax.axvline(t_spd, color="#7570b3", ls=":", lw=1.6, label=f"Peak Speed ({t_spd:.0f} ms)")
+            ax.axvline(t_dec, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({t_dec:.0f} ms)")
+            ax.axvline(t_end, color="forestgreen", ls="-.", lw=1.5, label=f"Touch Endpoint ({t_end:.0f} ms)")
+        else:
+            ax.axvline(t_start, color="gray", ls=":", lw=1.2)
+            ax.axvline(0, color="red", ls="--", lw=1.5)
+            ax.axvline(t_acc, color="#0072B2", ls=":", lw=1.5)
+            ax.axvline(t_spd, color="#7570b3", ls=":", lw=1.6)
+            ax.axvline(t_dec, color="#d95f02", ls=":", lw=1.5)
+            ax.axvline(t_end, color="forestgreen", ls="-.", lw=1.5)
+        if blank_win is not None:
+            ax.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5, label="Stim Blanking" if (is_first_col and show_labels) else None)
+
+    step = 1 if n_units <= 45 else (2 if n_units <= 70 else 5)
+    y_ticks = np.arange(0, n_units, step)
     im_ref = None
-    for col_idx, (col_title, mat_disp, tr_grp, col_c) in enumerate(cols_config):
-        # ---------------------------------------------------------------------
-        # Row 1: Normalized Position [0–1]
-        # ---------------------------------------------------------------------
-        ax_pos = fig.add_subplot(gs[0, col_idx])
-        if norm_pos_all is not None and len(tr_grp) > 0:
-            pos_sub = norm_pos_all[tr_grp]
-            m_p = np.nanmean(pos_sub, axis=0)
-            s_p = np.nanstd(pos_sub, axis=0) / np.sqrt(max(len(pos_sub), 1))
-            ax_pos.plot(dataset.t_beh_ms, m_p, color=col_c, lw=2.2, label="Mean Position")
-            ax_pos.fill_between(dataset.t_beh_ms, m_p - s_p, m_p + s_p, color=col_c, alpha=0.25)
 
-        ax_pos.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)" if blank_win is None else "Stim Onset (t=0)")
-        ax_pos.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({med_t_peak_accel:.0f} ms)")
-        ax_pos.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6, label=f"Peak Speed ({med_t_peak_spd:.0f} ms)")
-        ax_pos.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({med_t_peak_decel:.0f} ms)")
-        ax_pos.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5, label=f"Touch Endpoint ({med_t_endpoint:.0f} ms)")
+    # =========================================================================
+    # CASE 1: DUAL-TARGET CONDITION (4 Rows: Pos, Spd, Order A Group, Order B Group)
+    # =========================================================================
+    if has_both:
+        fig = plt.figure(figsize=(17.5, 18.0))
+        gs = gridspec.GridSpec(
+            4, 2,
+            height_ratios=[0.95, 0.95, 3.4, 3.4],
+            hspace=0.22, wspace=0.14,
+            left=0.08, right=0.895, top=0.93, bottom=0.04
+        )
 
-        if blank_win is not None:
-            ax_pos.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5, label="Stim Blanking" if col_idx == 0 else None)
-
-        ax_pos.set_xlim(time_window_ms)
-        ax_pos.set_ylim(-0.08, 1.08)
-        ax_pos.set_title(col_title, fontsize=12.5, fontweight="bold", pad=8)
-        if col_idx == 0:
-            ax_pos.set_ylabel("Norm. Position [0–1]", fontsize=10.5, fontweight="bold")
-            ax_pos.legend(loc="upper left", frameon=False, fontsize=8.0, ncol=3)
-        ax_pos.tick_params(labelbottom=False)
-        ax_pos.grid(True, linestyle=":", alpha=0.4)
+        col_defs = [
+            (0, "Target A (Left Reaches)", idx_A, COLORS.get("Target A", "#1f77b4"), t_start_A, t_acc_A, t_spd_A, t_dec_A, t_end_A, pop_m_A),
+            (1, "Target B (Right Reaches)", idx_B, COLORS.get("Target B", "#d95f02"), t_start_B, t_acc_B, t_spd_B, t_dec_B, t_end_B, pop_m_B),
+        ]
 
         # ---------------------------------------------------------------------
-        # Row 2: Kinematic Speed (cm/s)
+        # Row 0: Normalized Position [0-1] Colored by Mean Population Firing Rate
         # ---------------------------------------------------------------------
-        ax_spd = fig.add_subplot(gs[1, col_idx], sharex=ax_pos)
-        if spd_all is not None and len(tr_grp) > 0:
-            spd_sub = spd_all[tr_grp]
-            m_s = np.nanmean(spd_sub, axis=0)
-            s_s = np.nanstd(spd_sub, axis=0) / np.sqrt(max(len(spd_sub), 1))
-            ax_spd.plot(dataset.t_beh_ms, m_s, color=col_c, lw=2.2, label="Mean Speed")
-            ax_spd.fill_between(dataset.t_beh_ms, m_s - s_s, m_s + s_s, color=col_c, alpha=0.25)
+        for c_idx, title_c, tr_grp, col_c, t_st, t_acc, t_spd, t_dec, t_end, p_m in col_defs:
+            ax_pos = fig.add_subplot(gs[0, c_idx])
+            pos_ln = None
+            if norm_pos_all is not None and len(tr_grp) > 0:
+                pos_sub = norm_pos_all[tr_grp]
+                m_p = np.nanmean(pos_sub, axis=0)
+                s_p = np.nanstd(pos_sub, axis=0) / np.sqrt(max(len(pos_sub), 1))
+                pos_ln = _plot_colored_kin_trace(ax_pos, m_p, s_p, p_m, f"Mean Pos (n={len(tr_grp)}; color=Pop P75 FR)")
 
-        ax_spd.axvline(0, color="red", ls="--", lw=1.5)
-        ax_spd.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_spd.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_spd.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
-
-        if blank_win is not None:
-            ax_spd.axvspan(b0, b1, color="gray", alpha=0.35, zorder=5)
-
-        ax_spd.set_xlim(time_window_ms)
-        if col_idx == 0:
-            ax_spd.set_ylabel("Speed (cm/s)", fontsize=10.5, fontweight="bold")
-            ax_spd.legend(loc="upper right", frameon=False, fontsize=8.0)
-        ax_spd.tick_params(labelbottom=False)
-        ax_spd.grid(True, linestyle=":", alpha=0.4)
+            _draw_col_landmarks(ax_pos, t_st, t_acc, t_spd, t_dec, t_end, is_first_col=(c_idx == 0), show_labels=True)
+            ax_pos.set_xlim(time_window_ms)
+            ax_pos.set_ylim(-0.08, 1.08)
+            ax_pos.set_title(f"1. Forward Hand Position (Color = Pop. P75 FR) | {title_c}", fontsize=11.5, fontweight="bold", pad=8)
+            if c_idx == 0:
+                ax_pos.set_ylabel("Norm. Position [0–1]", fontsize=10.5, fontweight="bold")
+            handles, labels = ax_pos.get_legend_handles_labels()
+            if pos_ln is not None:
+                handles = [pos_ln] + handles
+                labels = [pos_ln.get_label()] + labels
+            ax_pos.legend(handles, labels, loc="upper left", frameon=True, facecolor="white", framealpha=0.88, edgecolor="none", fontsize=7.2, ncol=2)
+            ax_pos.tick_params(labelbottom=False)
+            _style_clean_axis(ax_pos)
 
         # ---------------------------------------------------------------------
-        # Row 3: Population Firing Rate Heatmap
+        # Row 1: 3D Tangential Speed (cm/s) Colored by Mean Population Firing Rate
         # ---------------------------------------------------------------------
-        ax_hm = fig.add_subplot(gs[2, col_idx], sharex=ax_pos)
-        cmap_obj = plt.get_cmap(cmap).copy()
-        cmap_obj.set_bad(color="gray")
-        im = ax_hm.imshow(
-            mat_disp,
+        for c_idx, title_c, tr_grp, col_c, t_st, t_acc, t_spd, t_dec, t_end, p_m in col_defs:
+            ax_spd = fig.add_subplot(gs[1, c_idx])
+            spd_ln = None
+            if spd_all is not None and len(tr_grp) > 0:
+                spd_sub = spd_all[tr_grp]
+                m_s = np.nanmean(spd_sub, axis=0)
+                s_s = np.nanstd(spd_sub, axis=0) / np.sqrt(max(len(spd_sub), 1))
+                spd_ln = _plot_colored_kin_trace(ax_spd, m_s, s_s, p_m, f"Mean Speed (n={len(tr_grp)}; color=Pop P75 FR)", clip_zero=True)
+
+            _draw_col_landmarks(ax_spd, t_st, t_acc, t_spd, t_dec, t_end, is_first_col=(c_idx == 0), show_labels=False)
+            ax_spd.set_xlim(time_window_ms)
+            if max_spd_pop is not None and max_spd_pop > 0:
+                ax_spd.set_ylim(0, max_spd_pop)
+            ax_spd.set_title(f"2. 3D Tangential Speed (Color = Pop. P75 FR) | {title_c}", fontsize=11.5, fontweight="bold", pad=8)
+            if c_idx == 0:
+                ax_spd.set_ylabel("3D Speed (cm/s)", fontsize=10.5, fontweight="bold")
+            if spd_ln is not None:
+                ax_spd.legend(handles=[spd_ln], loc="upper right", frameon=True, facecolor="white", framealpha=0.88, edgecolor="none", fontsize=7.8)
+            ax_spd.tick_params(labelbottom=False)
+            _style_clean_axis(ax_spd)
+
+        # ---------------------------------------------------------------------
+        # Row 2: Subplot Group 1 (Population Heatmap Ordered by Target A)
+        # ---------------------------------------------------------------------
+        # Col 0: Target A (Sorted by A)
+        ax_hm2_0 = fig.add_subplot(gs[2, 0])
+        im0 = ax_hm2_0.imshow(
+            mat_A_disp_ordA,
             extent=[time_window_ms[0], time_window_ms[1], n_units - 0.5, -0.5],
-            cmap=cmap_obj,
-            vmin=vmin,
-            vmax=vmax,
-            aspect="auto",
-            interpolation="nearest",
+            cmap=cmap_obj, vmin=vmin, vmax=vmax, aspect="auto", interpolation="nearest",
         )
         if im_ref is None:
-            im_ref = im
+            im_ref = im0
+        _draw_col_landmarks(ax_hm2_0, t_start_A, t_acc_A, t_spd_A, t_dec_A, t_end_A, is_first_col=True, show_labels=False)
+        if batch_boundary is not None and 0 < batch_boundary < n_units:
+            ax_hm2_0.axhline(batch_boundary - 0.5, color="black", lw=2.8, zorder=8)
+            ax_hm2_0.axhline(batch_boundary - 0.5, color="gold", ls="--", lw=1.8, zorder=9)
+        ax_hm2_0.set_xlim(time_window_ms)
+        ax_hm2_0.set_ylim(n_units - 0.5, -0.5)
+        ax_hm2_0.set_yticks(y_ticks)
+        ax_hm2_0.set_yticklabels([f"u{sorted_uids_A[i]:03d}" for i in y_ticks], fontsize=7.5 if n_units > 30 else 8.5)
+        reg_lbl_hm = getattr(dataset, "region_label", "IntA")
+        ax_hm2_0.set_ylabel(f"{reg_lbl_hm} Unit (sorted by Target A peak latency)", fontsize=10.5, fontweight="bold")
+        ax_hm2_0.set_title("3A. Group 1: Ordered by Target A | Target A (Left Reach)", fontsize=12, fontweight="bold", pad=8)
+        ax_hm2_0.tick_params(labelbottom=False)
+        _style_clean_axis(ax_hm2_0)
 
-        ax_hm.axvline(0, color="red", ls="--", lw=1.5)
-        ax_hm.axvline(med_t_peak_accel, color="#0072B2", ls=":", lw=1.5)
-        ax_hm.axvline(med_t_peak_spd, color="#7570b3", ls=":", lw=1.6)
-        ax_hm.axvline(med_t_peak_decel, color="#d95f02", ls=":", lw=1.5)
-        ax_hm.axvline(med_t_endpoint, color="forestgreen", ls="-.", lw=1.5)
+        # Col 1: Target B in Target A Unit Order
+        ax_hm2_1 = fig.add_subplot(gs[2, 1])
+        ax_hm2_1.imshow(
+            mat_B_disp_ordA,
+            extent=[time_window_ms[0], time_window_ms[1], n_units - 0.5, -0.5],
+            cmap=cmap_obj, vmin=vmin, vmax=vmax, aspect="auto", interpolation="nearest",
+        )
+        _draw_col_landmarks(ax_hm2_1, t_start_B, t_acc_B, t_spd_B, t_dec_B, t_end_B, is_first_col=False, show_labels=False)
+        if batch_boundary is not None and 0 < batch_boundary < n_units:
+            ax_hm2_1.axhline(batch_boundary - 0.5, color="black", lw=2.8, zorder=8)
+            ax_hm2_1.axhline(batch_boundary - 0.5, color="gold", ls="--", lw=1.8, zorder=9)
+            n_rm = batch_boundary
+            n_nr = n_units - batch_boundary
+            ax_hm2_1.text(
+                time_window_ms[1] - 12, (n_rm - 1) / 2.0,
+                f"Reach-Modulated (n={n_rm})", color="#1b4d3e", fontsize=8.0,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#e8f5e9", edgecolor="#2e7d32", alpha=0.88, lw=1.0),
+            )
+            ax_hm2_1.text(
+                time_window_ms[1] - 12, n_rm + (n_nr - 1) / 2.0,
+                f"Non-Reach (n={n_nr})", color="#333333", fontsize=8.0,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#f5f5f5", edgecolor="#888888", alpha=0.88, lw=1.0),
+            )
+        ax_hm2_1.set_xlim(time_window_ms)
+        ax_hm2_1.set_ylim(n_units - 0.5, -0.5)
+        ax_hm2_1.tick_params(labelleft=False, labelbottom=False)
+        ax_hm2_1.set_title("3B. Group 1: Ordered by Target A | Target B in Target A Order", fontsize=12, fontweight="bold", pad=8)
+        _style_clean_axis(ax_hm2_1)
 
-        if blank_win is not None:
-            ax_hm.axvspan(b0, b1, color="gray", alpha=0.55, zorder=10)
+        # ---------------------------------------------------------------------
+        # Row 3: Subplot Group 2 (Population Heatmap Ordered by Target B)
+        # ---------------------------------------------------------------------
+        # Col 0: Target A in Target B Unit Order
+        ax_hm3_0 = fig.add_subplot(gs[3, 0])
+        ax_hm3_0.imshow(
+            mat_A_disp_ordB,
+            extent=[time_window_ms[0], time_window_ms[1], n_units - 0.5, -0.5],
+            cmap=cmap_obj, vmin=vmin, vmax=vmax, aspect="auto", interpolation="nearest",
+        )
+        _draw_col_landmarks(ax_hm3_0, t_start_A, t_acc_A, t_spd_A, t_dec_A, t_end_A, is_first_col=True, show_labels=False)
+        if batch_boundary is not None and 0 < batch_boundary < n_units:
+            ax_hm3_0.axhline(batch_boundary - 0.5, color="black", lw=2.8, zorder=8)
+            ax_hm3_0.axhline(batch_boundary - 0.5, color="gold", ls="--", lw=1.8, zorder=9)
+        ax_hm3_0.set_xlim(time_window_ms)
+        ax_hm3_0.set_ylim(n_units - 0.5, -0.5)
+        ax_hm3_0.set_yticks(y_ticks)
+        ax_hm3_0.set_yticklabels([f"u{sorted_uids_B[i]:03d}" for i in y_ticks], fontsize=7.5 if n_units > 30 else 8.5)
+        ax_hm3_0.set_ylabel(f"{reg_lbl_hm} Unit (sorted by Target B peak latency)", fontsize=10.5, fontweight="bold")
+        ax_hm3_0.set_title("4A. Group 2: Ordered by Target B | Target A in Target B Order", fontsize=12, fontweight="bold", pad=8)
+        ax_hm3_0.set_xlabel("Time from IR Beam Crossing (ms)", fontsize=11, fontweight="bold")
+        _style_clean_axis(ax_hm3_0)
 
+        # Col 1: Target B (Sorted by B)
+        ax_hm3_1 = fig.add_subplot(gs[3, 1])
+        ax_hm3_1.imshow(
+            mat_B_disp_ordB,
+            extent=[time_window_ms[0], time_window_ms[1], n_units - 0.5, -0.5],
+            cmap=cmap_obj, vmin=vmin, vmax=vmax, aspect="auto", interpolation="nearest",
+        )
+        _draw_col_landmarks(ax_hm3_1, t_start_B, t_acc_B, t_spd_B, t_dec_B, t_end_B, is_first_col=False, show_labels=False)
+        if batch_boundary is not None and 0 < batch_boundary < n_units:
+            ax_hm3_1.axhline(batch_boundary - 0.5, color="black", lw=2.8, zorder=8)
+            ax_hm3_1.axhline(batch_boundary - 0.5, color="gold", ls="--", lw=1.8, zorder=9)
+            n_rm = batch_boundary
+            n_nr = n_units - batch_boundary
+            ax_hm3_1.text(
+                time_window_ms[1] - 12, (n_rm - 1) / 2.0,
+                f"Reach-Modulated (n={n_rm})", color="#1b4d3e", fontsize=8.0,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#e8f5e9", edgecolor="#2e7d32", alpha=0.88, lw=1.0),
+            )
+            ax_hm3_1.text(
+                time_window_ms[1] - 12, n_rm + (n_nr - 1) / 2.0,
+                f"Non-Reach (n={n_nr})", color="#333333", fontsize=8.0,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#f5f5f5", edgecolor="#888888", alpha=0.88, lw=1.0),
+            )
+        ax_hm3_1.set_xlim(time_window_ms)
+        ax_hm3_1.set_ylim(n_units - 0.5, -0.5)
+        ax_hm3_1.tick_params(labelleft=False)
+        ax_hm3_1.set_title("4B. Group 2: Ordered by Target B | Target B (Right Reach)", fontsize=12, fontweight="bold", pad=8)
+        ax_hm3_1.set_xlabel("Time from IR Beam Crossing (ms)", fontsize=11, fontweight="bold")
+        _style_clean_axis(ax_hm3_1)
+
+        # Colorbar spanning Kinematic Traces & Heatmap Groups 1 & 2
+        cbar_ax = fig.add_axes([0.915, 0.05, 0.018, 0.85])
+        cbar = fig.colorbar(im_ref, cax=cbar_ax)
+        cbar.set_label(cb_label, fontsize=11, fontweight="bold")
+
+    # =========================================================================
+    # CASE 2: SINGLE-TARGET CONDITION (3 Rows: Colored Pos, Colored Spd, Heatmap)
+    # =========================================================================
+    else:
+        tgt_letter = "A" if n_A > 0 else ("B" if n_B > 0 else None)
+        tgt_name = "Target A (Left Reach)" if n_A > 0 else ("Target B (Right Reach)" if n_B > 0 else "All Reaches")
+        col_color = COLORS.get("Target A" if n_A > 0 else "Target B", "#1f77b4")
+        disp_mat = mat_A_disp_ordA if n_A > 0 else (mat_B_disp_ordB if n_B > 0 else mat_all_disp_A)
+        tr_indices = idx_A if n_A > 0 else (idx_B if n_B > 0 else np.arange(dataset.n_trials))
+        sorted_uids = sorted_uids_A if n_A > 0 else sorted_uids_B
+        t_start = dataset.get_reach_start(tgt_letter)
+        t_acc, t_spd, t_dec, t_end = dataset.get_landmarks(tgt_letter)
+        p_m_s = _pop_p75_only(disp_mat)
+
+        fig = plt.figure(figsize=(11.5, 12.0))
+        gs = gridspec.GridSpec(
+            3, 1,
+            height_ratios=[1.05, 1.05, 3.7],
+            hspace=0.22,
+            left=0.10, right=0.87, top=0.88, bottom=0.07
+        )
+
+        # Row 1: Normalized Position Colored by Pop P75 Firing Rate
+        ax_pos = fig.add_subplot(gs[0, 0])
+        pos_ln_c = None
+        if norm_pos_all is not None and len(tr_indices) > 0:
+            pos_sub = norm_pos_all[tr_indices]
+            m_p = np.nanmean(pos_sub, axis=0)
+            s_p = np.nanstd(pos_sub, axis=0) / np.sqrt(max(len(pos_sub), 1))
+            pos_ln_c = _plot_colored_kin_trace(ax_pos, m_p, s_p, p_m_s, f"Mean Pos (n={len(tr_indices)}; color=Pop P75 FR)")
+        _draw_col_landmarks(ax_pos, t_start, t_acc, t_spd, t_dec, t_end, is_first_col=True, show_labels=True)
+        ax_pos.set_xlim(time_window_ms)
+        ax_pos.set_ylim(-0.08, 1.08)
+        ax_pos.set_title(f"1. Forward Hand Position (Color = Pop. P75 FR) | {tgt_name}", fontsize=12.0, fontweight="bold", pad=8)
+        ax_pos.set_ylabel("Norm. Position [0–1]", fontsize=10.5, fontweight="bold")
+        handles_c, labels_c = ax_pos.get_legend_handles_labels()
+        if pos_ln_c is not None:
+            handles_c = [pos_ln_c] + handles_c
+            labels_c = [pos_ln_c.get_label()] + labels_c
+        ax_pos.legend(handles_c, labels_c, loc="upper left", frameon=True, facecolor="white", framealpha=0.88, edgecolor="none", fontsize=7.5, ncol=3)
+        ax_pos.tick_params(labelbottom=False)
+        _style_clean_axis(ax_pos)
+
+        # Row 2: Speed Colored by Mean Population Firing Rate
+        ax_spd = fig.add_subplot(gs[1, 0], sharex=ax_pos)
+        spd_ln_c = None
+        if spd_all is not None and len(tr_indices) > 0:
+            spd_sub = spd_all[tr_indices]
+            m_s = np.nanmean(spd_sub, axis=0)
+            s_s = np.nanstd(spd_sub, axis=0) / np.sqrt(max(len(spd_sub), 1))
+            spd_ln_c = _plot_colored_kin_trace(ax_spd, m_s, s_s, p_m_s, f"Mean Speed (n={len(tr_indices)}; color=Pop P75 FR)", clip_zero=True)
+        _draw_col_landmarks(ax_spd, t_start, t_acc, t_spd, t_dec, t_end, is_first_col=True, show_labels=False)
+        ax_spd.set_xlim(time_window_ms)
+        if max_spd_pop is not None and max_spd_pop > 0:
+            ax_spd.set_ylim(0, max_spd_pop)
+        ax_spd.set_ylabel("3D Tangential Speed (cm/s)", fontsize=10.5, fontweight="bold")
+        ax_spd.set_title(f"2. 3D Tangential Speed (Color = Pop. P75 FR) | {tgt_name}", fontsize=12.0, fontweight="bold", pad=8)
+        if spd_ln_c is not None:
+            ax_spd.legend(handles=[spd_ln_c], loc="upper right", frameon=True, facecolor="white", framealpha=0.88, edgecolor="none", fontsize=8.0)
+        ax_spd.tick_params(labelbottom=False)
+        _style_clean_axis(ax_spd)
+
+        # Row 3: Heatmap
+        ax_hm = fig.add_subplot(gs[2, 0], sharex=ax_pos)
+        im = ax_hm.imshow(
+            disp_mat,
+            extent=[time_window_ms[0], time_window_ms[1], n_units - 0.5, -0.5],
+            cmap=cmap_obj, vmin=vmin, vmax=vmax, aspect="auto", interpolation="nearest",
+        )
+        im_ref = im
+        _draw_col_landmarks(ax_hm, t_start, t_acc, t_spd, t_dec, t_end, is_first_col=True, show_labels=False)
+        if batch_boundary is not None and 0 < batch_boundary < n_units:
+            ax_hm.axhline(batch_boundary - 0.5, color="black", lw=3.0, zorder=8)
+            ax_hm.axhline(batch_boundary - 0.5, color="gold", ls="--", lw=2.0, zorder=9)
+            n_rm = batch_boundary
+            n_nr = n_units - batch_boundary
+            ax_hm.text(
+                time_window_ms[1] - 12, (n_rm - 1) / 2.0,
+                f"Reach-Modulated (n={n_rm})", color="#1b4d3e", fontsize=8.5,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#e8f5e9", edgecolor="#2e7d32", alpha=0.85, lw=1.0),
+            )
+            ax_hm.text(
+                time_window_ms[1] - 12, n_rm + (n_nr - 1) / 2.0,
+                f"Non-Reach (n={n_nr})", color="#333333", fontsize=8.5,
+                fontweight="bold", ha="right", va="center",
+                bbox=dict(boxstyle="round,pad=0.25", facecolor="#f5f5f5", edgecolor="#888888", alpha=0.85, lw=1.0),
+            )
         ax_hm.set_xlim(time_window_ms)
-        ax_hm.set_ylim(n_units - 0.5, -0.5)  # Row 0 (earliest peak) at top
+        ax_hm.set_ylim(n_units - 0.5, -0.5)
         ax_hm.set_xlabel("Time from IR Beam Crossing (ms)", fontsize=11, fontweight="bold")
-        if col_idx == 0:
-            sort_lbl = "Target A" if n_A > 0 else "All Reaches"
-            ax_hm.set_ylabel(f"IntA Unit (sorted by {sort_lbl} peak response latency)", fontsize=11, fontweight="bold")
-            step = 1 if n_units <= 25 else (5 if n_units <= 60 else 10)
-            y_ticks = np.arange(0, n_units, step)
-            ax_hm.set_yticks(y_ticks)
-            ax_hm.set_yticklabels([f"u{sorted_uids[i]}" for i in y_ticks], fontsize=8.5)
-        else:
-            ax_hm.tick_params(labelleft=False)
+        sort_lbl = "Target A" if n_A > 0 else ("Target B" if n_B > 0 else "All Reaches")
+        reg_lbl_hm = getattr(dataset, "region_label", "IntA")
+        ax_hm.set_ylabel(f"{reg_lbl_hm} Unit (sorted by {sort_lbl} peak response latency)", fontsize=11, fontweight="bold")
+        ax_hm.set_yticks(y_ticks)
+        ax_hm.set_yticklabels([f"u{sorted_uids[i]:03d}" for i in y_ticks], fontsize=7.5 if n_units > 30 else 8.5)
+        _style_clean_axis(ax_hm)
 
-    # Colorbar
-    cbar_ax = fig.add_axes([0.915, 0.08, 0.02, 0.52])
-    cbar = fig.colorbar(im_ref, cax=cbar_ax)
-    cbar.set_label(cb_label, fontsize=11, fontweight="bold")
+        cbar_ax = fig.add_axes([0.90, 0.08, 0.02, 0.78])
+        cbar = fig.colorbar(im_ref, cax=cbar_ax)
+        cbar.set_label(cb_label, fontsize=11, fontweight="bold")
 
-    # Overall Header
-    metric_name = "Normalized Modulation (z-score)" if z_score else "Δ Firing Rate (Hz)"
+    # Consolidated Single Header
     cond_title = dataset.condition_label
     br_tag = dataset.get_br_condition_tag()
     if len(cond_title) > 65:
         cond_title = cond_title[:62] + "..."
     blank_str = f" | Stim Blanking: [{b0:+.0f}, {b1:+.0f}] ms" if blank_win is not None else ""
+    reg_lbl_hm = getattr(dataset, "region_label", "IntA")
     fig.suptitle(
-        f"IntA Population Firing Rates ({metric_name}) [{br_tag}] | Monkey Nike\n"
+        f"{reg_lbl_hm} Population Firing Rates ({metric_name}) [{br_tag}] | Monkey {dataset.monkey}\n"
         f"{cond_title} | n = {n_units} units{blank_str}\n"
-        f"Pre-Reach Baseline Reference: [{baseline_window_ms[0]:.0f}, {baseline_window_ms[1]:.0f}] ms",
-        fontsize=12,
+        f"{title_batch_str} | Pre-Reach Baseline Reference: [{baseline_window_ms[0]:.0f}, {baseline_window_ms[1]:.0f}] ms",
+        fontsize=12.5,
         fontweight="bold",
-        y=0.96,
+        y=0.985 if has_both else 0.965,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2000,214 +2977,827 @@ def plot_inta_population_firing_rate_heatmap(
     print(f"  [saved] Population Firing Rate Heatmap -> {out_path.name}")
 
 
-def plot_inta_unit_quality_diagnostic(
-    dataset: IntAReachingDataset,
-    unit_id: int,
+def _align_trials_to_timebase(
+    src_t: np.ndarray,
+    src_mat: np.ndarray,
+    ref_t: np.ndarray,
+) -> np.ndarray:
+    """Interpolate a (n_trials, n_t) array onto ref_t if time grids differ."""
+    if src_mat is None or src_mat.size == 0:
+        return np.empty((0, len(ref_t)), dtype=float)
+    if len(src_t) == len(ref_t) and np.allclose(src_t, ref_t, atol=1e-6):
+        return np.asarray(src_mat, dtype=float)
+    out = np.full((src_mat.shape[0], len(ref_t)), np.nan, dtype=float)
+    for i in range(src_mat.shape[0]):
+        row = np.asarray(src_mat[i], dtype=float)
+        valid = np.isfinite(row) & np.isfinite(src_t)
+        if np.sum(valid) >= 2:
+            out[i] = np.interp(ref_t, src_t[valid], row[valid], left=np.nan, right=np.nan)
+    return out
+
+
+def plot_inta_speed_comparison(
+    ctrl_dataset: IntAReachingDataset,
+    stim_datasets: Sequence[IntAReachingDataset],
     out_path: Path,
-    analyzer: Optional[Any] = None,
-    br_tag: Optional[str] = None,
+    time_window_ms: Tuple[float, float] = WIN_PLOT_MS,
 ) -> None:
     """
-    Spike Sorting Quality & Isolation Diagnostic Card for a single unit:
-      - Panel A: Action Potential Waveform on Peak Contacts (from template or analyzer)
-      - Panel B: Inter-Spike Interval (ISI) Distribution with 1.5 ms Refractory Line
-      - Panel C: Spike Autocorrelogram (ACG, [-50, +50] ms) showing Refractory Dip
-      - Panel D: Trial-by-Trial Firing Rate Stability across Session Timeline
+    Compare 3D tangential reach speed between Control and Stimulation condition(s):
+      - Row 1: 3D Tangential Speed (cm/s, Mean +/- SEM) for Control and Stim condition(s).
+      - Row 2: Speed Difference (Delta Speed = Control - Stim, cm/s) with propagated +/- SEM,
+               y = 0 reference line, pointwise Welch's t-test significance (p < 0.05),
+               and peak braking / acceleration summary.
     """
-    if br_tag is None:
-        br_tag = dataset.get_br_condition_tag()
-
-    trial_spikes = dataset.unit_spikes.get(unit_id, [])
-    if len(trial_spikes) == 0:
+    if ctrl_dataset is None or not stim_datasets:
         return
 
-    # Aggregate all spikes and ISIs
-    all_spikes_list = []
-    all_isis_list = []
-    reach_frs = []
-    base_frs = []
+    ctrl_spd_all = ctrl_dataset.kinematics.get("speed")
+    ctrl_t = np.asarray(ctrl_dataset.t_beh_ms, dtype=float)
+    if ctrl_spd_all is None or ctrl_spd_all.size == 0 or ctrl_t.size == 0:
+        return
+
+    t_mask = (ctrl_t >= time_window_ms[0]) & (ctrl_t <= time_window_ms[1])
+    if not np.any(t_mask):
+        return
+    t_sub = ctrl_t[t_mask]
+
+    # Discover whether Target A, Target B, or both have trials
+    def _has_target(tgt: str) -> bool:
+        if np.any(ctrl_dataset.target_labels == tgt):
+            for sds in stim_datasets:
+                if np.any(sds.target_labels == tgt) and sds.kinematics.get("speed") is not None:
+                    return True
+        return False
+
+    has_A = _has_target("A")
+    has_B = _has_target("B")
+    has_both = has_A and has_B
+
+    if has_both:
+        col_defs = [
+            (0, "Target A (Left Reaches)", "A"),
+            (1, "Target B (Right Reaches)", "B"),
+        ]
+    elif has_A or has_B:
+        tgt_only = "A" if has_A else "B"
+        lbl_only = "Target A (Left Reaches)" if has_A else "Target B (Right Reaches)"
+        col_defs = [(0, lbl_only, tgt_only)]
+    else:
+        col_defs = [(0, "All Reaches", None)]
+
+    n_cols = len(col_defs)
+    fig, axes = plt.subplots(
+        nrows=2,
+        ncols=n_cols,
+        figsize=(16.5 if n_cols == 2 else 10.5, 9.5),
+        sharex="col",
+        squeeze=False,
+    )
+
+    stim_palette = ["#1f77b4", "#d95f02", "#7570b3", "#e7298a", "#1b9e77", "#a6761d", "#666666"]
+    if len(stim_datasets) > len(stim_palette):
+        cmap_s = plt.get_cmap("viridis")
+        stim_colors = [cmap_s(i / max(len(stim_datasets) - 1, 1)) for i in range(len(stim_datasets))]
+    else:
+        stim_colors = stim_palette[:len(stim_datasets)]
+
+    ctrl_tag = ctrl_dataset.get_br_condition_tag()
+
+    def _clean_short_label(ds: IntAReachingDataset) -> str:
+        lbl = ds.condition_label
+        if len(lbl) > 36:
+            lbl = lbl[:33] + "..."
+        return f"{lbl} [{ds.get_br_condition_tag()}]"
+
+    global_spd_max = 0.0
+    global_diff_abs = 5.0
+
+    for c_idx, col_title, tgt in col_defs:
+        ax_spd = axes[0, c_idx]
+        ax_diff = axes[1, c_idx]
+
+        idx_ctrl = np.flatnonzero(ctrl_dataset.target_labels == tgt) if tgt is not None else np.arange(ctrl_dataset.n_trials)
+        if len(idx_ctrl) == 0:
+            continue
+
+        ctrl_mat = np.asarray(ctrl_spd_all[idx_ctrl], dtype=float)[:, t_mask]
+        n_ctrl_valid = np.sum(np.isfinite(ctrl_mat), axis=0)
+        m_ctrl = np.nanmean(ctrl_mat, axis=0)
+        sd_ctrl = np.nanstd(ctrl_mat, axis=0, ddof=1) if len(idx_ctrl) > 1 else np.zeros_like(m_ctrl)
+        sem_ctrl = np.where(n_ctrl_valid > 0, sd_ctrl / np.sqrt(np.maximum(n_ctrl_valid, 1)), np.nan)
+
+        if np.any(np.isfinite(m_ctrl)):
+            global_spd_max = max(global_spd_max, float(np.nanmax(m_ctrl + np.nan_to_num(sem_ctrl, nan=0.0))))
+
+        # Plot Control Mean +/- SEM
+        ctrl_lbl = f"Control [{ctrl_tag}] (n={len(idx_ctrl)})"
+        ax_spd.plot(t_sub, m_ctrl, color="#222222", lw=2.6, ls="--", zorder=5, label=ctrl_lbl)
+        valid_c = np.isfinite(m_ctrl) & np.isfinite(sem_ctrl)
+        if np.any(valid_c):
+            ax_spd.fill_between(
+                t_sub,
+                np.maximum(0.0, m_ctrl - sem_ctrl),
+                m_ctrl + sem_ctrl,
+                where=valid_c,
+                color="#222222",
+                alpha=0.14,
+                lw=0,
+            )
+
+        t_acc_c, t_spd_c, t_dec_c, t_end_c = ctrl_dataset.get_landmarks_for_trials(idx_ctrl, target_fallback=tgt)
+
+        # Plot each Stim condition & Control - Stim difference
+        sig_masks: List[Tuple[str, Any, np.ndarray]] = []
+
+        for s_i, stim_ds in enumerate(stim_datasets):
+            stim_spd_raw = stim_ds.kinematics.get("speed")
+            if stim_spd_raw is None or stim_spd_raw.size == 0:
+                continue
+            idx_stim = np.flatnonzero(stim_ds.target_labels == tgt) if tgt is not None else np.arange(stim_ds.n_trials)
+            if len(idx_stim) == 0:
+                continue
+
+            stim_aligned_full = _align_trials_to_timebase(
+                np.asarray(stim_ds.t_beh_ms, dtype=float),
+                np.asarray(stim_spd_raw[idx_stim], dtype=float),
+                ctrl_t,
+            )
+            stim_mat = stim_aligned_full[:, t_mask]
+            n_stim_valid = np.sum(np.isfinite(stim_mat), axis=0)
+            m_stim = np.nanmean(stim_mat, axis=0)
+            sd_stim = np.nanstd(stim_mat, axis=0, ddof=1) if len(idx_stim) > 1 else np.zeros_like(m_stim)
+            sem_stim = np.where(n_stim_valid > 0, sd_stim / np.sqrt(np.maximum(n_stim_valid, 1)), np.nan)
+
+            if np.any(np.isfinite(m_stim)):
+                global_spd_max = max(global_spd_max, float(np.nanmax(m_stim + np.nan_to_num(sem_stim, nan=0.0))))
+
+            s_col = stim_colors[s_i]
+            s_lbl = f"{_clean_short_label(stim_ds)} (n={len(idx_stim)})"
+            ax_spd.plot(t_sub, m_stim, color=s_col, lw=2.3, zorder=4, label=s_lbl)
+            valid_s = np.isfinite(m_stim) & np.isfinite(sem_stim)
+            if np.any(valid_s):
+                ax_spd.fill_between(
+                    t_sub,
+                    np.maximum(0.0, m_stim - sem_stim),
+                    m_stim + sem_stim,
+                    where=valid_s,
+                    color=s_col,
+                    alpha=0.20,
+                    lw=0,
+                )
+
+            # Control - Stim difference & propagated SEM
+            diff_m = m_ctrl - m_stim
+            diff_sem = np.sqrt(np.square(sem_ctrl) + np.square(sem_stim))
+            valid_d = np.isfinite(diff_m) & np.isfinite(diff_sem)
+
+            if np.any(valid_d):
+                global_diff_abs = max(
+                    global_diff_abs,
+                    float(np.nanmax(np.abs(diff_m[valid_d]) + np.nan_to_num(diff_sem[valid_d], nan=0.0))),
+                )
+
+            diff_lbl = f"Control − {stim_ds.get_br_condition_tag()}"
+            ax_diff.plot(t_sub, diff_m, color=s_col, lw=2.4, zorder=4, label=diff_lbl)
+            if np.any(valid_d):
+                ax_diff.fill_between(
+                    t_sub,
+                    diff_m - diff_sem,
+                    diff_m + diff_sem,
+                    where=valid_d,
+                    color=s_col,
+                    alpha=0.22,
+                    lw=0,
+                )
+
+            # Pointwise Welch's t-test (Control vs Stim)
+            p_vals = np.ones(len(t_sub), dtype=float)
+            for j in range(len(t_sub)):
+                c_col = ctrl_mat[:, j]
+                s_col_vals = stim_mat[:, j]
+                c_col = c_col[np.isfinite(c_col)]
+                s_col_vals = s_col_vals[np.isfinite(s_col_vals)]
+                if len(c_col) >= 3 and len(s_col_vals) >= 3:
+                    try:
+                        _, p_j = stats.ttest_ind(c_col, s_col_vals, equal_var=False)
+                        if np.isfinite(p_j):
+                            p_vals[j] = float(p_j)
+                    except Exception:
+                        pass
+            sig_mask = (p_vals < 0.05) & valid_d
+            sig_masks.append((stim_ds.get_br_condition_tag(), s_col, sig_mask))
+
+        # Landmarks & stim train duration shading (when 1 stim condition)
+        for ax in (ax_spd, ax_diff):
+            ax.axvspan(ctrl_dataset.get_reach_start(tgt), t_end_c, color="mediumseagreen", alpha=0.07)
+            ax.axvline(0, color="red", ls="--", lw=1.5, label="Stim / IR Onset (t=0)" if ax is ax_spd else None)
+            ax.axvline(t_spd_c, color="#7570b3", ls=":", lw=1.4, label=f"Ctrl Peak Spd ({t_spd_c:.0f} ms)" if ax is ax_spd else None)
+            ax.axvline(t_end_c, color="forestgreen", ls="-.", lw=1.4, label=f"Ctrl Endpoint ({t_end_c:.0f} ms)" if ax is ax_spd else None)
+            if len(stim_datasets) == 1 and stim_datasets[0].stim_dur_ms > 0:
+                sdur = stim_datasets[0].stim_dur_ms
+                ax.axvspan(
+                    0.0, sdur, color="gold", alpha=0.16, zorder=1,
+                    label=f"Stim Train ({sdur:.0f} ms)" if ax is ax_spd else None,
+                )
+
+        ax_spd.set_xlim(time_window_ms)
+        ax_spd.set_title(f"1. 3D Tangential Speed (Control vs. Stim) | {col_title}", fontsize=11.5, fontweight="bold", pad=8)
+        if c_idx == 0:
+            ax_spd.set_ylabel("3D Tangential Speed (cm/s)", fontsize=10.5, fontweight="bold")
+        ax_spd.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.85, edgecolor="none", fontsize=8.0)
+        ax_spd.tick_params(labelbottom=False)
+        _style_clean_axis(ax_spd)
+
+        # Row 2 formatting
+        ax_diff.axhline(0.0, color="#333333", ls="--", lw=1.3, zorder=2)
+        ax_diff.set_xlim(time_window_ms)
+        ax_diff.set_title(f"2. Speed Difference (Control − Stim) | {col_title}", fontsize=11.5, fontweight="bold", pad=8)
+        if c_idx == 0:
+            ax_diff.set_ylabel("Δ Speed (Ctrl − Stim, cm/s)", fontsize=10.5, fontweight="bold")
+        ax_diff.set_xlabel("Time from IR Beam Crossing / Stim Onset (ms)", fontsize=10.5, fontweight="bold")
+        ax_diff.legend(loc="upper right", frameon=True, facecolor="white", framealpha=0.85, edgecolor="none", fontsize=8.0)
+        _style_clean_axis(ax_diff)
+
+        # Store per-column metadata for unified Y limits & significance bars
+        ax_diff._sig_masks = sig_masks  # type: ignore[attr-defined]
+
+    # Apply consistent Y-axis limits across target columns & draw significance strips
+    y_spd_top = max(global_spd_max * 1.15, 25.0)
+    y_diff_lim = max(global_diff_abs * 1.30, 10.0)
+    for c_idx, _, _ in col_defs:
+        ax_spd = axes[0, c_idx]
+        ax_diff = axes[1, c_idx]
+        ax_spd.set_ylim(0.0, y_spd_top)
+        ax_diff.set_ylim(-y_diff_lim, y_diff_lim)
+
+        sig_masks = getattr(ax_diff, "_sig_masks", [])
+        n_active_sig = sum(1 for _, _, m in sig_masks if np.any(m))
+        active_idx = 0
+        for _, col_sig, mask_sig in sig_masks:
+            if np.any(mask_sig):
+                y_bar = -y_diff_lim * (0.95 - active_idx * 0.045)
+                t_sig = t_sub[mask_sig]
+                dt_bin = float(np.median(np.diff(t_sub))) if len(t_sub) > 1 else 10.0
+                for ts in t_sig:
+                    ax_diff.plot([ts - 0.45 * dt_bin, ts + 0.45 * dt_bin], [y_bar, y_bar], color=col_sig, lw=3.0, solid_capstyle="butt")
+                active_idx += 1
+
+        bottom_offset = 0.03 + (n_active_sig * 0.028 if n_active_sig > 0 else 0.0)
+        if n_active_sig > 0:
+            ax_diff.text(
+                0.015, bottom_offset, "Bottom bar: p < 0.05 (Welch t-test)",
+                transform=ax_diff.transAxes, fontsize=7.6, color="#444444", va="bottom", ha="left",
+            )
+            neg_lbl_y = bottom_offset + 0.055
+        else:
+            neg_lbl_y = 0.04
+
+        ax_diff.text(
+            0.015, 0.96, "+ (> 0): Stim slowed reach",
+            transform=ax_diff.transAxes, fontsize=8.0, fontweight="bold",
+            color="#444444", va="top", ha="left",
+        )
+        ax_diff.text(
+            0.015, neg_lbl_y, "− (< 0): Stim faster than Control",
+            transform=ax_diff.transAxes, fontsize=8.0, fontweight="bold",
+            color="#444444", va="bottom", ha="left",
+        )
+
+    stim_tags_str = ", ".join(ds.get_br_condition_tag() for ds in stim_datasets)
+    fig.suptitle(
+        f"IntA Reaching Speed Comparison: Control [{ctrl_tag}] vs. Stim [{stim_tags_str}] | {ctrl_dataset.session_name or ctrl_dataset.monkey}\n"
+        f"Top: 3D Tangential Speed (Mean ± SEM) | Bottom: Control − Stim Difference (Mean ± Propagated SEM)",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [saved] Speed Comparison (Control vs Stim) -> {out_path.name}")
+
+
+def plot_inta_3d_path_population_overlay(
+    dataset: IntAReachingDataset,
+    out_path: Path,
+    df_stats: Optional[pd.DataFrame] = None,
+    baseline_window_ms: Tuple[float, float] = BASELINE_WIN_MS,
+) -> None:
+    """
+    Overlay IntA unit population activity onto the median 3D reach trajectory (Task Frame, mm):
+      - Separate figure per condition (Control vs Stim each plotted cleanly on its own path).
+      - Side-by-side Target A (Left Reaches) and Target B (Right Reaches) columns when both exist.
+      - 4 Rows per Target:
+          * Row 0: Isometric 3D Trajectory (Lateral X, Forward Reach Y, Vertical Height Z in mm)
+          * Row 1: Top-Down Projection (Lateral X vs Forward Reach Y, mm) — tight 1:1 metric framing
+          * Row 2: Side / Sagittal Projection (Forward Reach Y vs Vertical Height Z, mm)
+          * Row 3: Spatial Peak Recruitment Density (% of units peaking vs Forward Reach Y, mm)
+      - Visual encoding:
+          * Color Ribbon = Mean Normalized Firing Rate [0-1] across Reach-Modulated units (GnBu colormap)
+          * Dark outer casing + variable ribbon thickness driven by local unit peak recruitment density
+          * Blanking window rendered subtly as a thin dotted gray line with Stim On / Off markers
+      - Output: PNG only.
+    """
+    xyz_all = dataset.kinematics.get("xyz_3d")
+    if xyz_all is None or xyz_all.size == 0 or not np.any(np.isfinite(xyz_all)):
+        print(f"  [skip] 3D path population overlay ({dataset.get_br_condition_tag()}): no 3D DLC coordinates available.")
+        return
+
+    if len(dataset.unit_ids) == 0:
+        return
+
+    if df_stats is None:
+        df_stats = compute_inta_population_modulation_stats(dataset)
+
+    idx_A = np.flatnonzero(dataset.target_labels == "A")
+    idx_B = np.flatnonzero(dataset.target_labels == "B")
+
+    def _has_finite_xyz(idxs: np.ndarray) -> bool:
+        return len(idxs) > 0 and np.any(np.isfinite(xyz_all[idxs]))
+
+    has_A = _has_finite_xyz(idx_A)
+    has_B = _has_finite_xyz(idx_B)
+    has_both = has_A and has_B
+
+    if has_both:
+        col_defs = [
+            (0, "Target A (Left Reaches)", "A", idx_A),
+            (1, "Target B (Right Reaches)", "B", idx_B),
+        ]
+    elif has_A or has_B:
+        tgt_only = "A" if has_A else "B"
+        idx_only = idx_A if has_A else idx_B
+        lbl_only = "Target A (Left Reaches)" if has_A else "Target B (Right Reaches)"
+        col_defs = [(0, lbl_only, tgt_only, idx_only)]
+    else:
+        col_defs = [(0, "All Reaches", None, np.arange(dataset.n_trials))]
+
+    # Select Reach-Modulated batch (fall back to all active units if none exceed threshold)
+    rm_rows = df_stats[df_stats["is_reach_modulated"] == True]
+    if len(rm_rows) > 0:
+        pop_uids = [int(u) for u in rm_rows["unit_id"].tolist()]
+        batch_label = f"Reach-Modulated (n={len(pop_uids)} units, MI > {REACH_MODULATION_THRESHOLD:.1f})"
+    else:
+        act_rows = df_stats[df_stats["peak_fr_hz"] >= 1.0]
+        pop_uids = [int(u) for u in (act_rows["unit_id"].tolist() if len(act_rows) > 0 else df_stats["unit_id"].tolist())]
+        batch_label = f"Active Population (n={len(pop_uids)} units; 0 units > MI threshold)"
+
+    t_beh = np.asarray(dataset.t_beh_ms, dtype=float)
     blank_win = dataset.blank_win_ms
     b0, b1 = blank_win if blank_win is not None else (None, None)
 
-    for tr in range(dataset.n_trials):
-        spks = np.asarray(trial_spikes[tr], float) if tr < len(trial_spikes) else np.zeros(0, float)
-        spks = spks[np.isfinite(spks)]
-        if blank_win is not None:
-            spks_clean = spks[(spks < b0) | (spks > b1)]
+    t_grid = np.arange(-460.0, 460.0 + 1.0, BIN_PSTH_MS)
+    ref_mask = (t_grid >= -450.0) & (t_grid <= 450.0)
+    if blank_win is not None:
+        ref_mask = ref_mask & ((t_grid < b0) | (t_grid > b1))
+
+    def _compute_target_payload(tr_idx: np.ndarray, t_path_max: float):
+        """Return fine median 3D path, normalized population FR ribbon, and spatial recruitment density."""
+        xyz_sub = xyz_all[tr_idx]  # (n_tr, n_t_beh, 3)
+        win_beh_range = (t_beh >= REACH_START_MS) & (t_beh <= t_path_max)
+        # Filter out flat/untracked trials before computing median trajectory
+        moving_rows = []
+        for r_i in range(xyz_sub.shape[0]):
+            seg_r = xyz_sub[r_i, win_beh_range, :]
+            fin_r = np.all(np.isfinite(seg_r), axis=1)
+            if np.sum(fin_r) >= 3:
+                span_max = float(np.max(np.ptp(seg_r[fin_r], axis=0)))
+                if span_max >= 1.0:
+                    moving_rows.append(xyz_sub[r_i])
+        n_tracked_3d = len(moving_rows)
+        if n_tracked_3d == 0:
+            return None
+        xyz_med = np.nanmedian(np.stack(moving_rows, axis=0), axis=0)  # (n_t_beh, 3)
+
+        win_mask_beh = (t_beh >= REACH_START_MS) & (t_beh <= t_path_max) & np.all(np.isfinite(xyz_med), axis=1)
+        if np.sum(win_mask_beh) < 3:
+            return None
+
+        t_win_beh = t_beh[win_mask_beh]
+        xyz_win = xyz_med[win_mask_beh]
+
+        unit_norm_list = []
+        peak_t_list: List[float] = []
+        peak_y_list: List[float] = []
+
+        for uid in pop_uids:
+            tr_spikes = dataset.unit_spikes.get(uid, [])
+            if not tr_spikes:
+                continue
+            rates_tr = [smooth_spike_train(tr_spikes[tr], t_grid, sigma_ms=SIGMA_PSTH_MS) for tr in tr_idx if tr < len(tr_spikes)]
+            if not rates_tr:
+                continue
+            mean_fr = np.nanmean(np.asarray(rates_tr, dtype=float), axis=0)
+
+            # Min-max normalize firing rate [0, 1] across valid peri-reach range (matching heatmap normalized_fr)
+            ref_vals = mean_fr[ref_mask] if np.any(ref_mask) else mean_fr
+            fin_ref = ref_vals[np.isfinite(ref_vals)]
+            if fin_ref.size == 0:
+                continue
+            fr_min = float(np.min(fin_ref))
+            fr_max = float(np.max(fin_ref))
+            denom = fr_max - fr_min
+            if denom <= 1e-6:
+                continue
+            norm_curve = np.clip((mean_fr - fr_min) / denom, 0.0, 1.0)
+            unit_norm_list.append(norm_curve)
+
+            # Unit peak timing & Forward-Y position along median reach path (excluding blanking)
+            pk_search = (t_grid >= float(t_win_beh[0])) & (t_grid <= float(t_win_beh[-1]))
+            if blank_win is not None:
+                pk_search = pk_search & ((t_grid < b0) | (t_grid > b1))
+            if np.any(pk_search) and fr_max >= 2.0:
+                sub_t = t_grid[pk_search]
+                sub_fr = mean_fr[pk_search]
+                t_pk = float(sub_t[int(np.nanargmax(sub_fr))])
+                y_pk = float(np.interp(t_pk, t_win_beh, xyz_win[:, 1]))
+                peak_t_list.append(t_pk)
+                peak_y_list.append(y_pk)
+
+        if not unit_norm_list:
+            return None
+
+        pop_norm_grid = np.nanmean(np.vstack(unit_norm_list), axis=0)
+
+        # Smooth 2 ms trajectory grid for ribbon rendering
+        t_fine = np.arange(float(t_win_beh[0]), float(t_win_beh[-1]) + 0.5, 2.0)
+        x_fine = np.interp(t_fine, t_win_beh, xyz_win[:, 0])
+        y_fine = np.interp(t_fine, t_win_beh, xyz_win[:, 1])
+        z_fine = np.interp(t_fine, t_win_beh, xyz_win[:, 2])
+        pop_norm_fine = np.interp(t_fine, t_grid, pop_norm_grid)
+
+        # Temporal peak recruitment density along path (Gaussian KDE sigma=22 ms) for ribbon swelling
+        if peak_t_list:
+            pk_t_arr = np.asarray(peak_t_list, dtype=float)
+            dens_t = np.mean(np.exp(-0.5 * ((t_fine[:, None] - pk_t_arr[None, :]) / 22.0) ** 2), axis=1)
+            d_max = float(np.max(dens_t))
+            dens_norm_fine = dens_t / d_max if d_max > 1e-6 else np.zeros_like(dens_t)
         else:
-            spks_clean = spks
-        all_spikes_list.append(spks_clean)
+            dens_norm_fine = np.zeros_like(t_fine)
 
-        # Firing rates in reach vs baseline
-        r_dur = (REACH_WIN_MS[1] - REACH_WIN_MS[0]) / 1000.0
-        b_dur = (BASELINE_WIN_MS[1] - BASELINE_WIN_MS[0]) / 1000.0
+        # Trial snippets clipped to exact path window for faint context
+        trials_win = []
+        for k_tr in range(xyz_sub.shape[0]):
+            tr_arr = xyz_sub[k_tr, win_mask_beh, :]
+            if np.sum(np.all(np.isfinite(tr_arr), axis=1)) >= 3:
+                trials_win.append(tr_arr)
+
+        return {
+            "t_win_beh": t_win_beh,
+            "xyz_win": xyz_win,
+            "t_fine": t_fine,
+            "x_fine": x_fine,
+            "y_fine": y_fine,
+            "z_fine": z_fine,
+            "pop_norm_fine": pop_norm_fine,
+            "dens_norm_fine": dens_norm_fine,
+            "peak_y_arr": np.asarray(peak_y_list, dtype=float),
+            "peak_t_arr": np.asarray(peak_t_list, dtype=float),
+            "trials_win": trials_win,
+            "n_tracked_3d": n_tracked_3d,
+        }
+
+    # Precompute target payloads & dynamic range for GnBu colorbar
+    payloads: Dict[int, Dict[str, Any]] = {}
+    active_col_defs = []
+    all_active_vals = []
+    for _, col_title, tgt, tr_idx in col_defs:
+        t_acc, t_spd, t_dec, t_end = dataset.get_landmarks_for_trials(tr_idx, target_fallback=tgt)
+        t_path_max = float(min(max(t_end + 120.0, 260.0), 450.0))
+        pay = _compute_target_payload(tr_idx, t_path_max=t_path_max)
+        if pay is not None:
+            new_idx = len(active_col_defs)
+            active_col_defs.append((new_idx, col_title, tgt, tr_idx))
+            pay["landmarks"] = (t_acc, t_spd, t_dec, t_end)
+            payloads[new_idx] = pay
+            vals = pay["pop_norm_fine"]
+            if blank_win is not None:
+                mt = pay["t_fine"]
+                vals = vals[(mt < b0) | (mt > b1)]
+            fin = vals[np.isfinite(vals)]
+            if fin.size > 0:
+                all_active_vals.append(fin)
+    col_defs = active_col_defs
+
+    if not payloads:
+        print(f"  [skip] 3D path population overlay ({dataset.get_br_condition_tag()}): insufficient finite 3D/neural data.")
+        return
+
+    if all_active_vals:
+        concat_v = np.concatenate(all_active_vals)
+        v_lo = max(0.0, round(float(np.nanpercentile(concat_v, 2)) - 0.03, 2))
+        v_hi = min(1.0, round(float(np.nanpercentile(concat_v, 99)) + 0.03, 2))
+        if v_hi - v_lo < 0.15:
+            v_lo, v_hi = 0.0, 1.0
+    else:
+        v_lo, v_hi = 0.0, 1.0
+
+    norm = Normalize(vmin=v_lo, vmax=v_hi)
+    cmap_obj = plt.get_cmap("GnBu")
+
+    n_cols = len(col_defs)
+    fig = plt.figure(figsize=(15.5 if n_cols == 2 else 9.5, 16.5))
+    gs = gridspec.GridSpec(
+        4, n_cols,
+        height_ratios=[1.45, 1.05, 0.95, 0.55],
+        hspace=0.30,
+        wspace=0.22 if n_cols == 2 else 0.14,
+        left=0.07, right=0.87, top=0.855, bottom=0.055,
+    )
+
+    def _compute_tight_bounds(arrays: Sequence[np.ndarray], pad_mm: float = 20.0, min_span: float = 80.0) -> Tuple[float, float]:
+        pts = np.concatenate([a[np.isfinite(a)] for a in arrays if a.size > 0])
+        if pts.size == 0:
+            return -50.0, 50.0
+        lo, hi = float(np.min(pts)) - pad_mm, float(np.max(pts)) + pad_mm
+        span = hi - lo
+        if span < min_span:
+            mid = 0.5 * (lo + hi)
+            lo, hi = mid - 0.5 * min_span, mid + 0.5 * min_span
+        return lo, hi
+
+    def _draw_ribbon(ax, x_arr, y_arr, pay, is_3d=False, z_arr=None):
+        """Draw dark-outlined GnBu ribbon (variable width from peak recruitment) with subtle dotted blanking."""
+        t_f = pay["t_fine"]
+        pop_v = pay["pop_norm_fine"]
+        dens_v = pay["dens_norm_fine"]
+
+        mid_t = 0.5 * (t_f[:-1] + t_f[1:])
+        mid_val = 0.5 * (pop_v[:-1] + pop_v[1:])
+        mid_dens = 0.5 * (dens_v[:-1] + dens_v[1:])
+
         if blank_win is not None:
-            r_cnt = np.sum((spks >= REACH_WIN_MS[0]) & (spks <= REACH_WIN_MS[1]) & ((spks < b0) | (spks > b1)))
-            ov_b0 = max(REACH_WIN_MS[0], b0)
-            ov_b1 = min(REACH_WIN_MS[1], b1)
-            blank_dur_s = max(0.0, (ov_b1 - ov_b0) / 1000.0)
-            effective_r_dur = max(r_dur - blank_dur_s, 0.05)
-            reach_frs.append(r_cnt / effective_r_dur)
+            in_blank = (mid_t >= b0) & (mid_t <= b1)
         else:
-            r_cnt = np.sum((spks >= REACH_WIN_MS[0]) & (spks <= REACH_WIN_MS[1]))
-            reach_frs.append(r_cnt / r_dur if r_dur > 0 else 0.0)
-        b_cnt = np.sum((spks >= BASELINE_WIN_MS[0]) & (spks <= BASELINE_WIN_MS[1]))
-        base_frs.append(b_cnt / b_dur if b_dur > 0 else 0.0)
+            in_blank = np.zeros(len(mid_t), dtype=bool)
+        active_seg = ~in_blank
 
-        if len(spks_clean) >= 2:
-            spks_sort = np.sort(spks_clean)
-            all_isis_list.extend(np.diff(spks_sort))
+        core_w = 4.2 + 5.0 * mid_dens
+        outer_w = core_w + 2.4
 
-    all_isis = np.array(all_isis_list)
-    total_spikes = sum(len(s) for s in all_spikes_list)
+        if is_3d and z_arr is not None:
+            core_3d = 3.2 + 3.6 * mid_dens
+            outer_3d = core_3d + 2.0
+            pts = np.column_stack([x_arr, y_arr, z_arr]).reshape(-1, 1, 3)
+            segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+            if np.any(active_seg):
+                lc_out = Line3DCollection(segs[active_seg], colors="#222222", linewidths=outer_3d[active_seg], capstyle="round", alpha=0.85, zorder=3)
+                ax.add_collection3d(lc_out)
+                lc = Line3DCollection(segs[active_seg], cmap=cmap_obj, norm=norm, linewidths=core_3d[active_seg], capstyle="round", zorder=4)
+                lc.set_array(mid_val[active_seg])
+                ax.add_collection3d(lc)
+            if np.any(in_blank):
+                lc_b = Line3DCollection(segs[in_blank], colors="#777777", linewidths=2.0, linestyles="dotted", alpha=0.85, zorder=3)
+                ax.add_collection3d(lc_b)
+        else:
+            pts = np.column_stack([x_arr, y_arr]).reshape(-1, 1, 2)
+            segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+            if np.any(active_seg):
+                lc_out = LineCollection(segs[active_seg], colors="#222222", linewidths=outer_w[active_seg], capstyle="round", alpha=0.85, zorder=3)
+                ax.add_collection(lc_out)
+                lc = LineCollection(segs[active_seg], cmap=cmap_obj, norm=norm, linewidths=core_w[active_seg], capstyle="round", zorder=4)
+                lc.set_array(mid_val[active_seg])
+                ax.add_collection(lc)
+            if np.any(in_blank):
+                lc_b = LineCollection(segs[in_blank], colors="#777777", linewidths=2.2, linestyles="dotted", alpha=0.85, zorder=3)
+                ax.add_collection(lc_b)
 
-    # Refractory violation statistics (< 1.5 ms)
-    valid_isis = all_isis[all_isis > 0]
-    n_violations = int(np.sum(valid_isis < 1.5))
-    violation_pct = (n_violations / max(len(valid_isis), 1)) * 100.0
+    for c_idx, col_title, tgt, tr_idx in col_defs:
+        if c_idx not in payloads:
+            continue
+        pay = payloads[c_idx]
+        t_f = pay["t_fine"]
+        xf, yf, zf = pay["x_fine"], pay["y_fine"], pay["z_fine"]
+        t_acc, t_spd, t_dec, t_end = pay["landmarks"]
 
-    if violation_pct < 1.0:
-        badge_color = "#1b7837"
-        status_str = "CLEAN SINGLE UNIT (< 1% violations)"
-    elif violation_pct < 2.5:
-        badge_color = "#d95f02"
-        status_str = "LIKELY MUA / CLUSTER (1-2.5% violations)"
-    else:
-        badge_color = "#b2182b"
-        status_str = "HIGH CONTAMINATION / MUA (> 2.5% violations)"
+        # Tight bounds anchored cleanly to the median reach trajectory
+        x_lo, x_hi = _compute_tight_bounds([xf], pad_mm=22.0, min_span=90.0)
+        y_lo, y_hi = _compute_tight_bounds([yf], pad_mm=20.0, min_span=120.0)
+        z_lo, z_hi = _compute_tight_bounds([zf], pad_mm=20.0, min_span=90.0)
 
-    fig = plt.figure(figsize=(13.5, 10.5))
-    gs = gridspec.GridSpec(2, 2, hspace=0.34, wspace=0.28)
+        lm_specs = [
+            ("Start (-200 ms)", float(t_f[0]), "s", "#222222", 52),
+            ("t=0 (IR / Stim)", 0.0, "D", "crimson", 64),
+            ("Peak Speed", float(t_spd), "^", "#7570b3", 72),
+            ("Endpoint", float(t_end), "*", "forestgreen", 130),
+        ]
 
-    # -------------------------------------------------------------------------
-    # Panel A: Mean Action Potential Waveform
-    # -------------------------------------------------------------------------
-    ax_a = fig.add_subplot(gs[0, 0])
-    template = None
+        # ---------------------------------------------------------------------
+        # Row 0: 3D Median Trajectory (tight box, proportional aspect)
+        # ---------------------------------------------------------------------
+        ax3d = fig.add_subplot(gs[0, c_idx], projection="3d")
+        for tr_arr in pay["trials_win"]:
+            fin = np.all(np.isfinite(tr_arr), axis=1)
+            ax3d.plot(tr_arr[fin, 0], tr_arr[fin, 1], tr_arr[fin, 2], color="#888888", alpha=0.18, lw=0.75, zorder=1)
 
-    if analyzer is not None:
-        try:
-            if hasattr(analyzer, "get_template"):
-                template = analyzer.get_template(unit_id)
-            elif hasattr(analyzer, "get_extension"):
-                tpl_ext = analyzer.get_extension("templates")
-                if tpl_ext is not None:
-                    all_tpls = tpl_ext.get_templates()
-                    u_list = list(analyzer.unit_ids)
-                    if unit_id in u_list:
-                        template = all_tpls[u_list.index(unit_id)]
-        except Exception:
-            template = None
+        _draw_ribbon(ax3d, xf, yf, pay, is_3d=True, z_arr=zf)
 
-    if template is not None and isinstance(template, np.ndarray) and template.ndim == 2:
-        n_samp, n_chan = template.shape
-        fs_wf = 30000.0
-        t_wf_ms = (np.arange(n_samp) - n_samp // 3) / fs_wf * 1000.0
+        for _, t_lm, mk, col_lm, sz_lm in lm_specs:
+            if float(t_f[0]) <= t_lm <= float(t_f[-1]):
+                xl = float(np.interp(t_lm, t_f, xf))
+                yl = float(np.interp(t_lm, t_f, yf))
+                zl = float(np.interp(t_lm, t_f, zf))
+                ax3d.scatter([xl], [yl], [zl], marker=mk, s=sz_lm, color=col_lm, edgecolor="white", linewidth=0.8, depthshade=False, zorder=8)
 
-        ptp = np.ptp(template, axis=0)
-        peak_ch = int(np.argmax(ptp))
-        peak_amp = float(ptp[peak_ch])
-        top_chans = np.argsort(ptp)[-4:][::-1]
+        if blank_win is not None and dataset.stim_dur_ms > 0:
+            t_off = float(dataset.stim_dur_ms)
+            if float(t_f[0]) <= t_off <= float(t_f[-1]):
+                ax3d.scatter(
+                    [float(np.interp(t_off, t_f, xf))],
+                    [float(np.interp(t_off, t_f, yf))],
+                    [float(np.interp(t_off, t_f, zf))],
+                    marker="o", s=58, facecolors="none", edgecolors="#d95f02", linewidths=1.8, depthshade=False, zorder=8,
+                )
 
-        for ch in top_chans:
-            if ch != peak_ch:
-                ax_a.plot(t_wf_ms, template[:, ch], color="gray", lw=1.2, alpha=0.55, label=f"Ch {ch}")
-        ax_a.plot(t_wf_ms, template[:, peak_ch], color="#08519c", lw=2.5, label=f"Peak Ch {peak_ch} ({peak_amp:.1f} uV)")
-        ax_a.axvline(0, color="black", ls=":", lw=1.0)
-        ax_a.set_xlabel("Time (ms)", fontsize=10, fontweight="bold")
-        ax_a.set_ylabel("Amplitude (uV)", fontsize=10, fontweight="bold")
-        ax_a.set_title(f"A. Action Potential Waveform (Peak Contact {peak_ch})", fontsize=11, fontweight="bold")
-        ax_a.legend(loc="upper right", frameon=False, fontsize=8.5)
-        ax_a.grid(True, linestyle=":", alpha=0.4)
-    else:
-        # Fallback informative display
-        ax_a.text(0.5, 0.55,
-                  f"Kilosort4 Template / Waveform\n\nUnit ID: {unit_id:03d}\nTotal Spikes Analyzed: {total_spikes:,}\n"
-                  f"Reach Mean FR: {np.mean(reach_frs):.1f} Hz\nBaseline Rest FR: {np.mean(base_frs):.1f} Hz\n\n"
-                  f"For multi-channel geometry waveforms, open:\nphy template-gui params.py",
-                  ha="center", va="center", fontsize=9.5, transform=ax_a.transAxes,
-                  bbox=dict(boxstyle="round,pad=0.6", fc="#f7f7f7", ec="#cccccc", lw=1.5))
-        ax_a.set_title(f"A. Unit Isolation & Firing Statistics | Unit {unit_id:03d}", fontsize=11, fontweight="bold")
-        ax_a.axis("off")
+        ax3d.set_xlim(x_lo, x_hi)
+        ax3d.set_ylim(y_lo, y_hi)
+        ax3d.set_zlim(z_lo, z_hi)
+        ax3d.set_box_aspect((max(x_hi - x_lo, 1.0), max(y_hi - y_lo, 1.0), max(z_hi - z_lo, 1.0)))
+        ax3d.view_init(elev=22, azim=-58)
+        n_3d_tr = int(pay.get("n_tracked_3d", len(tr_idx)))
+        tr_sub_txt = f"n={len(tr_idx)} reaches" if n_3d_tr == len(tr_idx) else f"n={len(tr_idx)} reaches; 3D path from {n_3d_tr} tracked"
+        ax3d.set_title(f"1. 3D Median Path & Population Activity | {col_title}\n({tr_sub_txt})", fontsize=11.0, fontweight="bold", pad=8)
+        ax3d.set_xlabel("Lateral X (mm)", fontsize=8.8, labelpad=4)
+        ax3d.set_ylabel("Forward Y (mm)", fontsize=8.8, labelpad=4)
+        ax3d.set_zlabel("Height Z (mm)", fontsize=8.8, labelpad=4)
+        ax3d.tick_params(labelsize=7.8)
 
-    # -------------------------------------------------------------------------
-    # Panel B: Inter-Spike Interval (ISI) Distribution
-    # -------------------------------------------------------------------------
-    ax_b = fig.add_subplot(gs[0, 1])
-    if len(valid_isis) > 0:
-        isi_sub = valid_isis[valid_isis <= 50.0]
-        bins_isi = np.arange(0, 51.0, 1.0)
-        ax_b.hist(isi_sub, bins=bins_isi, color="#2b5c8f", edgecolor="black", alpha=0.75, label="Observed ISIs")
-        ax_b.axvline(1.5, color="crimson", ls="--", lw=2.2, label="1.5 ms Refractory Limit")
-        ax_b.set_xlim(0, 50)
-        ax_b.set_xlabel("Inter-Spike Interval (ms)", fontsize=10, fontweight="bold")
-        ax_b.set_ylabel("Spike Count", fontsize=10, fontweight="bold")
-        ax_b.set_title(f"B. ISI Distribution (Violations < 1.5 ms: {violation_pct:.2f}%)", fontsize=11, fontweight="bold")
-        ax_b.legend(loc="upper right", frameon=False, fontsize=8.5)
-        ax_b.annotate(status_str, xy=(0.96, 0.76), xycoords="axes fraction", ha="right",
-                      fontsize=9.0, fontweight="bold", color=badge_color,
-                      bbox=dict(boxstyle="round,pad=0.35", fc="white", ec=badge_color, lw=1.6))
-        ax_b.grid(True, linestyle=":", alpha=0.3)
-    else:
-        ax_b.text(0.5, 0.5, "Insufficient spikes for ISI distribution", ha="center", va="center", transform=ax_b.transAxes)
-        ax_b.set_title("B. ISI Distribution", fontsize=11, fontweight="bold")
+        # ---------------------------------------------------------------------
+        # Row 1: Top-Down View (X-Y, tight equal box so reach fills the panel!)
+        # ---------------------------------------------------------------------
+        ax_xy = fig.add_subplot(gs[1, c_idx])
+        ax_xy.set_facecolor("#f7f9fb")
+        for tr_arr in pay["trials_win"]:
+            fin = np.all(np.isfinite(tr_arr), axis=1)
+            ax_xy.plot(tr_arr[fin, 0], tr_arr[fin, 1], color="#888888", alpha=0.22, lw=0.8, zorder=1)
 
-    # -------------------------------------------------------------------------
-    # Panel C: Spike Autocorrelogram (ACG)
-    # -------------------------------------------------------------------------
-    ax_c = fig.add_subplot(gs[1, 0])
-    lags = []
-    for spks in all_spikes_list:
-        if len(spks) >= 2:
-            diffs = spks[:, None] - spks[None, :]
-            np.fill_diagonal(diffs, np.nan)
-            sub_d = diffs[np.isfinite(diffs) & (np.abs(diffs) <= 50.0)]
-            lags.extend(sub_d)
+        _draw_ribbon(ax_xy, xf, yf, pay, is_3d=False)
 
-    if len(lags) > 0:
-        bins_acg = np.arange(-50.5, 51.5, 1.0)
-        ax_c.hist(lags, bins=bins_acg, color="#4393c3", edgecolor="#2166ac", alpha=0.8, label="Spike ACG")
-        ax_c.axvline(0, color="crimson", ls="--", lw=1.5)
-        ax_c.axvspan(-1.5, 1.5, color="crimson", alpha=0.18, label="Refractory Notch (±1.5 ms)")
-        ax_c.set_xlim(-50, 50)
-        ax_c.set_xlabel("Time Lag (ms)", fontsize=10, fontweight="bold")
-        ax_c.set_ylabel("Coincidence Count", fontsize=10, fontweight="bold")
-        ax_c.set_title("C. Spike Autocorrelogram (Dip to 0 at t=0 ms)", fontsize=11, fontweight="bold")
-        ax_c.legend(loc="upper right", frameon=False, fontsize=8.5)
-        ax_c.grid(True, linestyle=":", alpha=0.3)
-    else:
-        ax_c.text(0.5, 0.5, "Insufficient spikes for autocorrelogram", ha="center", va="center", transform=ax_c.transAxes)
-        ax_c.set_title("C. Spike Autocorrelogram", fontsize=11, fontweight="bold")
+        for _, t_lm, mk, col_lm, sz_lm in lm_specs:
+            if float(t_f[0]) <= t_lm <= float(t_f[-1]):
+                xl = float(np.interp(t_lm, t_f, xf))
+                yl = float(np.interp(t_lm, t_f, yf))
+                ax_xy.scatter([xl], [yl], marker=mk, s=sz_lm, color=col_lm, edgecolor="white", linewidth=0.8, zorder=8)
 
-    # -------------------------------------------------------------------------
-    # Panel D: Trial-by-Trial Firing Rate Stability
-    # -------------------------------------------------------------------------
-    ax_d = fig.add_subplot(gs[1, 1])
-    trial_nums = np.arange(1, dataset.n_trials + 1)
-    ax_d.plot(trial_nums, reach_frs, "o-", color="#1f77b4", lw=1.8, ms=4, alpha=0.75, label="Reach FR ([-50, 350] ms)")
-    ax_d.plot(trial_nums, base_frs, "s--", color="#7f7f7f", lw=1.4, ms=3, alpha=0.6, label="Baseline Rest FR ([-500, -200] ms)")
-    ax_d.set_xlabel("Trial Number (Chronological)", fontsize=10, fontweight="bold")
-    ax_d.set_ylabel("Firing Rate (Hz)", fontsize=10, fontweight="bold")
-    ax_d.set_title(f"D. Trial-by-Trial Stability across Session (n = {dataset.n_trials} Trials)", fontsize=11, fontweight="bold")
-    ax_d.legend(loc="upper right", frameon=False, fontsize=8.5)
-    ax_d.set_ylim(bottom=0)
-    ax_d.grid(True, linestyle=":", alpha=0.4)
+        if blank_win is not None and dataset.stim_dur_ms > 0:
+            t_off = float(dataset.stim_dur_ms)
+            if float(t_f[0]) <= t_off <= float(t_f[-1]):
+                ax_xy.scatter(
+                    [float(np.interp(t_off, t_f, xf))],
+                    [float(np.interp(t_off, t_f, yf))],
+                    marker="o", s=65, facecolors="none", edgecolors="#d95f02", linewidths=2.0, zorder=8,
+                )
 
-    # Master Figure Super-Title
+        # Symmetric padding around reach in X-Y with 1:1 box scaling
+        xy_span = max(x_hi - x_lo, y_hi - y_lo)
+        x_mid, y_mid = 0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi)
+        ax_xy.set_xlim(x_mid - 0.5 * xy_span, x_mid + 0.5 * xy_span)
+        ax_xy.set_ylim(y_mid - 0.5 * xy_span, y_mid + 0.5 * xy_span)
+        ax_xy.set_aspect("equal", adjustable="box")
+        ax_xy.set_title(f"2. Top-Down View (X–Y, 1:1 mm) | {col_title}", fontsize=10.8, fontweight="bold", pad=6)
+        ax_xy.set_xlabel("Lateral X (mm)", fontsize=9.5, fontweight="bold")
+        if c_idx == 0:
+            ax_xy.set_ylabel("Forward Reach Y (mm)", fontsize=9.5, fontweight="bold")
+        _style_clean_axis(ax_xy)
+
+        # ---------------------------------------------------------------------
+        # Row 2: Side / Sagittal View (Y-Z, tight equal box)
+        # ---------------------------------------------------------------------
+        ax_yz = fig.add_subplot(gs[2, c_idx])
+        ax_yz.set_facecolor("#f7f9fb")
+        for tr_arr in pay["trials_win"]:
+            fin = np.all(np.isfinite(tr_arr), axis=1)
+            ax_yz.plot(tr_arr[fin, 1], tr_arr[fin, 2], color="#888888", alpha=0.22, lw=0.8, zorder=1)
+
+        _draw_ribbon(ax_yz, yf, zf, pay, is_3d=False)
+
+        for _, t_lm, mk, col_lm, sz_lm in lm_specs:
+            if float(t_f[0]) <= t_lm <= float(t_f[-1]):
+                yl = float(np.interp(t_lm, t_f, yf))
+                zl = float(np.interp(t_lm, t_f, zf))
+                ax_yz.scatter([yl], [zl], marker=mk, s=sz_lm, color=col_lm, edgecolor="white", linewidth=0.8, zorder=8)
+
+        if blank_win is not None and dataset.stim_dur_ms > 0:
+            t_off = float(dataset.stim_dur_ms)
+            if float(t_f[0]) <= t_off <= float(t_f[-1]):
+                ax_yz.scatter(
+                    [float(np.interp(t_off, t_f, yf))],
+                    [float(np.interp(t_off, t_f, zf))],
+                    marker="o", s=65, facecolors="none", edgecolors="#d95f02", linewidths=2.0, zorder=8,
+                )
+
+        ax_yz.set_xlim(y_lo, y_hi)
+        ax_yz.set_ylim(z_lo, z_hi)
+        ax_yz.set_aspect("equal", adjustable="box")
+        ax_yz.set_title(f"3. Side / Sagittal View (Y–Z, 1:1 mm) | {col_title}", fontsize=10.8, fontweight="bold", pad=6)
+        ax_yz.set_xlabel("Forward Reach Y (mm)", fontsize=9.5, fontweight="bold")
+        if c_idx == 0:
+            ax_yz.set_ylabel("Vertical Height Z (mm)", fontsize=9.5, fontweight="bold")
+        _style_clean_axis(ax_yz)
+
+        # ---------------------------------------------------------------------
+        # Row 3: Spatial Peak Recruitment Density (% of units peaking vs Forward Y)
+        # ---------------------------------------------------------------------
+        ax_dens = fig.add_subplot(gs[3, c_idx])
+        pk_y = pay["peak_y_arr"]
+        y_grid = np.linspace(y_lo, y_hi, 180)
+        if pk_y.size > 0:
+            # Smooth Gaussian histogram (% of units peaking within +/- 15 mm window along Forward Y)
+            bin_edges = np.linspace(y_lo, y_hi, 19)
+            counts, edges = np.histogram(pk_y, bins=bin_edges)
+            pct = (counts / max(len(pk_y), 1)) * 100.0
+            bin_w = float(edges[1] - edges[0])
+            ax_dens.bar(
+                0.5 * (edges[:-1] + edges[1:]), pct, width=bin_w * 0.85,
+                color="#7bccc4", edgecolor="#08589e", alpha=0.65, lw=0.9, zorder=2,
+                label=f"Peak Location Hist (n={len(pk_y)} units)",
+            )
+            # Smooth KDE overlay
+            kde_vals = np.mean(np.exp(-0.5 * ((y_grid[:, None] - pk_y[None, :]) / 14.0) ** 2), axis=1)
+            if np.max(kde_vals) > 0 and np.max(pct) > 0:
+                kde_scaled = kde_vals * (np.max(pct) / np.max(kde_vals)) * 0.95
+                ax_dens.plot(y_grid, kde_scaled, color="#084081", lw=2.0, zorder=3)
+
+        # Landmark vertical lines mapped to Forward Y (mm)
+        for lbl_lm, t_lm, _, col_lm, _ in lm_specs[1:]:
+            if float(t_f[0]) <= t_lm <= float(t_f[-1]):
+                yl = float(np.interp(t_lm, t_f, yf))
+                ls_lm = "--" if "t=0" in lbl_lm else (":" if "Peak" in lbl_lm else "-.")
+                ax_dens.axvline(yl, color=col_lm, ls=ls_lm, lw=1.4, zorder=4)
+
+        if blank_win is not None:
+            yb0 = float(np.interp(np.clip(b0, t_f[0], t_f[-1]), t_f, yf))
+            yb1 = float(np.interp(np.clip(b1, t_f[0], t_f[-1]), t_f, yf))
+            if abs(yb1 - yb0) > 1.0:
+                ax_dens.axvspan(min(yb0, yb1), max(yb0, yb1), color="gray", alpha=0.16, zorder=1, label="Stim Blanking Span")
+
+        ax_dens.set_xlim(y_lo, y_hi)
+        ax_dens.set_ylim(bottom=0.0)
+        ax_dens.set_title(f"4. Peak Recruitment Along Forward Y | {col_title}", fontsize=10.4, fontweight="bold", pad=5)
+        ax_dens.set_xlabel("Forward Reach Y (mm)", fontsize=9.5, fontweight="bold")
+        if c_idx == 0:
+            ax_dens.set_ylabel("% Units Peaking", fontsize=9.2, fontweight="bold")
+        ax_dens.legend(loc="upper left", frameon=False, fontsize=7.8)
+        _style_clean_axis(ax_dens)
+
+    # Shared Colorbar (Mean Normalized Firing Rate, GnBu)
+    cbar_ax = fig.add_axes([0.895, 0.22, 0.018, 0.58])
+    sm = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, cax=cbar_ax)
+    cbar.set_label(
+        f"Mean Normalized Firing Rate [0–1]\n{batch_label}",
+        fontsize=10.0,
+        fontweight="bold",
+    )
+
+    # Unified Marker Legend below suptitle
+    legend_handles = [
+        Line2D([0], [0], color="#888888", alpha=0.45, lw=1.2, label="Individual Trials"),
+        Line2D([0], [0], marker="s", color="w", markerfacecolor="#222222", markersize=7, label="Start (-200 ms)"),
+        Line2D([0], [0], marker="D", color="w", markerfacecolor="crimson", markersize=7.5, label="t=0 (IR / Stim On)"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor="#7570b3", markersize=8, label="Peak Speed"),
+        Line2D([0], [0], marker="*", color="w", markerfacecolor="forestgreen", markersize=11, label="Reach Endpoint"),
+        Line2D([0], [0], color="#08589e", lw=4.0, label="Ribbon Width ~ Peak Density"),
+    ]
+    if blank_win is not None:
+        legend_handles.append(
+            Line2D([0], [0], color="#777777", ls=":", lw=2.4, label=f"Blanked [{b0:+.0f}, {b1:+.0f}] ms")
+        )
+        if dataset.stim_dur_ms > 0:
+            legend_handles.append(
+                Line2D([0], [0], marker="o", color="w", markerfacecolor="none", markeredgecolor="#d95f02", markeredgewidth=2.0, markersize=7.5, label=f"Stim Off (+{dataset.stim_dur_ms:.0f} ms)")
+            )
+    fig.legend(
+        handles=legend_handles,
+        loc="upper center",
+        bbox_to_anchor=(0.47, 0.922),
+        ncol=4,
+        frameon=False,
+        fontsize=8.5,
+    )
+
+    br_tag = dataset.get_br_condition_tag()
+    cond_title = dataset.condition_label
+    if len(cond_title) > 70:
+        cond_title = cond_title[:67] + "..."
     fig.suptitle(
-        f"Anterior Interposed Nucleus (IntA) | Spike-Sorted Single Unit {unit_id:03d} Quality Diagnostics [{br_tag}]\n"
-        f"Condition: {dataset.condition_label} | Monkey: {dataset.monkey}\n"
-        f"Total Spikes: {total_spikes:,} | Reach FR: {np.mean(reach_frs):.1f} Hz | Baseline: {np.mean(base_frs):.1f} Hz | ISI Violations (< 1.5 ms): {violation_pct:.2f}%",
-        fontsize=13, fontweight="bold", y=0.995,
+        f"IntA Population Activity Along Median 3D Reach Path [{br_tag}] | {dataset.monkey}\n"
+        f"{cond_title} | Color Ribbon (GnBu): Mean Norm. FR | Width & Bottom Panel: Unit Peak Recruitment",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.98,
     )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    fig.savefig(out_path, format="png", dpi=250, bbox_inches="tight")
     plt.close(fig)
-    print(f"  [saved] {out_path.name}")
+    print(f"  [saved] 3D Path Population Overlay (PNG only) -> {out_path.name}")
 
 
-# =============================================================================
 # 8. MAIN PIPELINE & CLI
 # =============================================================================
 def parse_arguments() -> argparse.Namespace:
@@ -2234,91 +3824,86 @@ def parse_arguments() -> argparse.Namespace:
         "--all_controls", "--all-controls", dest="all_controls", action="store_true", default=False,
         help="Load all control reaches across the entire session to maximize statistical power."
     )
+    parser.add_argument(
+        "--session", type=str, default=None,
+        help="Session name (e.g. NRR_RW012 or NRR_RW022)."
+    )
+    parser.add_argument(
+        "--heatmap_metric", "--heatmap-metric", dest="heatmap_metric", type=str,
+        choices=["normalized_fr", "z_score", "delta_fr"], default=None,
+        help=f"Population heatmap firing rate scaling (default: {HEATMAP_METRIC_MODE})."
+    )
+    parser.add_argument(
+        "--ua_arrays", "--ua-arrays", dest="ua_arrays", type=str, nargs="*", default=None,
+        help="Optional sorted Utah arrays to also plot (defaults to any present in PeriStim_sorted_UA)."
+    )
     return parser.parse_args()
 
 
-def main():
-    args = parse_arguments()
-
-    # Determine output folder
-    if args.out_dir is not None:
-        out_root = Path(args.out_dir)
-    elif OUT_BASE is not None:
-        out_root = OUT_BASE / "figures" / "sorted_IntA"
-    else:
-        out_root = REPO_ROOT / "results" / "figures" / "sorted_IntA"
+def _run_reaching_analysis_pipeline(
+    session: str,
+    sess_dir: Optional[Path],
+    eval_brs: Optional[List[int]],
+    cond_tag: str,
+    peri_dir: Optional[Path],
+    out_root: Path,
+    ephys_extractor: UnitEphysExtractor,
+    args: argparse.Namespace,
+    region_label: str = "IntA",
+    ctrl_fallback_peri_dir: Optional[Path] = None,
+) -> None:
+    """Execute full single/multi-condition reach modulation + heatmap + speed analysis for one sorted region."""
     out_root.mkdir(parents=True, exist_ok=True)
-
-    print("=" * 80)
-    print(" ANTERIOR INTERPOSED NUCLEUS (IntA) REACHING CHARACTERIZATION")
-    print(" Centered on IR Beam Crossing (t = 0 ms) | Monkey Nike (NPRW Probe)")
-    print("=" * 80)
-    print(f"Output Directory: {out_root}")
-
-    # Determine Blackrock condition filter
-    eval_brs = args.br_idx or PROCESS_ONLY
-    if eval_brs:
-        try:
-            eval_brs = sorted(list(set(int(x) for x in eval_brs)))
-        except Exception:
-            eval_brs = []
-
-    # Attempt to load SortingAnalyzer from checkpoints/spikesorting/NPRW_concat_blanking/analyzer
-    analyzer = None
-    if si is not None:
-        cand_folders = [
-            out_root.parents[1] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer_manual",
-            out_root.parents[1] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer_SLAy",
-            out_root.parents[1] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer",
-            out_root.parents[2] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer_manual",
-            out_root.parents[2] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer_SLAy",
-            out_root.parents[2] / "checkpoints" / "spikesorting" / "NPRW_concat_blanking" / "analyzer",
-        ]
-        analyzer_folder = next((p for p in cand_folders if p.exists()), None)
-        if analyzer_folder is not None:
-            try:
-                analyzer = si.load_sorting_analyzer(analyzer_folder)
-                print(f"[IntA Analysis] Loaded SortingAnalyzer from: {analyzer_folder}")
-            except Exception as e:
-                print(f"[IntA Analysis] Note loading analyzer: {e}")
+    heatmap_metric = args.heatmap_metric or HEATMAP_METRIC_MODE
 
     # =========================================================================
     # CASE A: SINGLE CONDITION (OR DEFAULT ALL CONTROLS)
     # =========================================================================
     if not eval_brs or len(eval_brs) <= 1:
         dataset = load_real_reaching_dataset(
-            peri_dir=args.data_dir,
+            peri_dir=peri_dir,
             process_only=eval_brs,
             all_controls=args.all_controls,
+            session=session,
+            sess_dir=sess_dir,
         )
 
         if dataset is None or len(dataset.unit_ids) == 0:
-            print("\n[IntA Analysis] No reaching data available to process.")
-            print("[IntA Analysis] Please verify checkpoints in PeriStim_sorted or PeriStim.")
+            print(f"\n[{region_label} Analysis] No reaching data available to process.")
+            print(f"[{region_label} Analysis] Please verify checkpoints in {peri_dir}.")
             return
+        dataset.region_label = region_label
 
         br_tag = dataset.get_br_condition_tag()
-        print(f"\n[IntA Analysis] Active Condition Tag: {br_tag}")
+        print(f"\n[{region_label} Analysis] Active Condition Tag: {br_tag}")
 
         cond_dir = out_root / br_tag
         cond_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Population Modulation Statistics
-        print(f"\n[IntA Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
+        print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
         df_stats = compute_inta_population_modulation_stats(dataset)
 
-        csv_path_cond = cond_dir / f"IntA_unit_modulation_stats_{br_tag}.csv"
-        csv_path_root = out_root / f"IntA_unit_modulation_stats_{br_tag}.csv"
+        csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
+        csv_path_root = out_root / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
         df_stats.to_csv(csv_path_cond, index=False)
         df_stats.to_csv(csv_path_root, index=False)
-        df_stats.to_csv(out_root / "IntA_unit_modulation_stats.csv", index=False)
+        df_stats.to_csv(out_root / f"{region_label}_unit_modulation_stats.csv", index=False)
         print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
 
         phase_counts = df_stats["reach_phase"].value_counts()
         n_tot = len(df_stats)
+        n_reach_mod = int(df_stats["is_reach_modulated"].sum())
+        n_non_reach = n_tot - n_reach_mod
+        med_ep_val = dataset.kinematics.get("median_t_endpoint", 350.0)
+
         print("---------------------------------------------------------------------------")
-        print(f"  Total IntA Units Analyzed: {n_tot}")
+        print(f"  Total {region_label} Units Analyzed: {n_tot}")
         print(f"  Condition Evaluated: {dataset.condition_label} [{br_tag}]")
+        print(f"  Reach Period: [{REACH_START_MS:.1f}, {med_ep_val:.1f}] ms | Non-Reach Base: [{NON_REACH_WIN_MS[0]:.1f}, {NON_REACH_WIN_MS[1]:.1f}] ms")
+        print(f"  Modulation Index (MI) Split Threshold: > {REACH_MODULATION_THRESHOLD:.2f}")
+        print(f"  - Reach-Modulated Units (MI > 0.1):     {n_reach_mod:3d}/{n_tot} ({n_reach_mod/max(n_tot,1)*100:5.1f}%)")
+        print(f"  - Non-Reach-Modulated Units (MI <= 0.1): {n_non_reach:3d}/{n_tot} ({n_non_reach/max(n_tot,1)*100:5.1f}%)")
         print("  Reaching Epoch Peaking Breakdown (relative to Peak Speed & Endpoint):")
         for ph in ["Pre-Crossing", "Acceleration", "Deceleration / Pre-Endpoint", "Post-Touch / Endpoint"]:
             cnt = phase_counts.get(ph, 0)
@@ -2327,132 +3912,248 @@ def main():
         print(f"  - Directionally Tuned (Target A vs B): {dir_cnt}/{n_tot} ({dir_cnt/max(n_tot,1)*100:.1f}%)")
         print("---------------------------------------------------------------------------")
 
-        # 2. Single-Unit Profiles & Spike Sorting Quality Diagnostics
-        print(f"\n[IntA Analysis] Step 2: Generating single-unit profiles and quality diagnostics for [{br_tag}]...")
+        # 2. Single-Unit Profiles Split into Reach vs Non-Reach Batches
+        print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
         single_dir = cond_dir / "single_unit_profiles"
-        quality_dir = cond_dir / "quality_diagnostics"
-        single_dir.mkdir(parents=True, exist_ok=True)
-        quality_dir.mkdir(parents=True, exist_ok=True)
+        batch_reach_dir = single_dir / "reach_modulated"
+        batch_non_reach_dir = single_dir / "non_reach_modulated"
+        batch_reach_dir.mkdir(parents=True, exist_ok=True)
+        batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
 
         units_to_plot = args.units if (args.units is not None and len(args.units) > 0) else dataset.unit_ids
         if args.units is None:
             active_uids = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
-            if active_uids:
-                units_to_plot = active_uids
-            else:
-                units_to_plot = dataset.unit_ids[:25]
+            units_to_plot = active_uids if active_uids else dataset.unit_ids
 
+        uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
+        ephys_extractor.populate_dataset(dataset, units_to_plot)
         for uid in units_to_plot:
-            plot_inta_single_unit_profile(dataset, uid, single_dir, br_tag=br_tag)
-            out_qual = quality_dir / f"IntA_unit_{uid:03d}_{br_tag}_quality.png"
-            plot_inta_unit_quality_diagnostic(dataset, uid, out_qual, analyzer=analyzer, br_tag=br_tag)
+            u_stat = uid_to_stats.get(uid, {})
+            is_reach = u_stat.get("is_reach_modulated", False)
+            dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
+            plot_inta_single_unit_profile(dataset, uid, dest_dir, br_tag=br_tag, unit_stats=u_stat)
 
-        # 3. Population Firing Rate Heatmap Figure (-500 to 500 ms, RdBu_r, Baseline -800 to -650 ms)
-        print(f"\n[IntA Analysis] Step 3: Generating population firing rate heatmap for [{br_tag}] (-500 to 500 ms, RdBu_r)...")
-        heatmap_png_cond = cond_dir / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.png"
-        heatmap_svg_cond = cond_dir / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.svg"
-        plot_inta_population_firing_rate_heatmap(dataset, heatmap_png_cond, z_score=True)
-        plot_inta_population_firing_rate_heatmap(dataset, heatmap_svg_cond, z_score=True)
+        # 3. Population Firing Rate Heatmaps
+        print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
 
-        heatmap_png_root = out_root / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.png"
-        heatmap_svg_root = out_root / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.svg"
-        try:
-            shutil.copy2(heatmap_png_cond, heatmap_png_root)
-            shutil.copy2(heatmap_svg_cond, heatmap_svg_root)
-            shutil.copy2(heatmap_png_cond, out_root / "figure_IntA_population_firing_rate_heatmap.png")
-            shutil.copy2(heatmap_svg_cond, out_root / "figure_IntA_population_firing_rate_heatmap.svg")
-        except Exception:
-            pass
+        if n_reach_mod > 0:
+            hm_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
+            plot_inta_population_firing_rate_heatmap(dataset, hm_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
+            try:
+                shutil.copy2(hm_reach_png, out_root / hm_reach_png.name)
+            except Exception:
+                pass
+
+        if n_non_reach > 0:
+            hm_non_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
+            plot_inta_population_firing_rate_heatmap(dataset, hm_non_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
+            try:
+                shutil.copy2(hm_non_reach_png, out_root / hm_non_reach_png.name)
+            except Exception:
+                pass
+
+        # 4. If single condition is a Stim condition, compare speed against baseline Control
+        if dataset.condition_type == "stim_reach":
+            print(f"\n[{region_label} Analysis] Step 4: Generating Control vs Stim Speed Comparison for [{br_tag}]...")
+            ctrl_ds = load_real_reaching_dataset(
+                peri_dir=peri_dir,
+                process_only=None,
+                all_controls=True,
+                session=session,
+                sess_dir=sess_dir,
+            )
+            if (ctrl_ds is None or ctrl_ds.kinematics.get("speed") is None) and (region_label == "IntA" or ctrl_fallback_peri_dir is not None):
+                ctrl_ds = load_real_reaching_dataset(
+                    peri_dir=ctrl_fallback_peri_dir,
+                    process_only=None,
+                    all_controls=True,
+                    session=session,
+                    sess_dir=sess_dir,
+                )
+            if ctrl_ds is not None and ctrl_ds.kinematics.get("speed") is not None:
+                spd_comp_cond = cond_dir / f"figure_{region_label}_speed_comparison_{br_tag}_vs_control.png"
+                plot_inta_speed_comparison(ctrl_ds, [dataset], spd_comp_cond)
+                try:
+                    shutil.copy2(spd_comp_cond, out_root / spd_comp_cond.name)
+                except Exception:
+                    pass
+            else:
+                print(f"[{region_label} Analysis]   Note: No baseline control condition found for Control − Stim speed comparison.")
 
     # =========================================================================
-    # CASE B: MULTIPLE CONDITIONS (INDIVIDUAL ANALYSES + COMPARISON OVERLAY)
+    # CASE B: MULTIPLE CONDITIONS (INDIVIDUAL CONDITION ANALYSES)
     # =========================================================================
     else:
-        print(f"\n[IntA Analysis] Multiple conditions detected in process_only: {eval_brs}")
-        print("[IntA Analysis] Running individual isolated analyses for EACH condition followed by multi-condition comparison...")
+        print(f"\n[{region_label} Analysis] Multiple conditions detected in process_only: {eval_brs}")
+        print(f"[{region_label} Analysis] Running individual isolated analyses for EACH condition...")
 
         datasets_by_br: Dict[int, IntAReachingDataset] = {}
-        all_active_uids: set = set()
+        cond_dirs_by_br: Dict[int, Path] = {}
 
         for b_idx in eval_brs:
             print("\n" + "=" * 75)
-            print(f"[IntA Analysis] >>> Loading and analyzing Condition BR_{b_idx:03d} individually...")
+            print(f"[{region_label} Analysis] >>> Loading and analyzing Condition BR_{b_idx:03d} individually...")
             print("=" * 75)
 
             ds_cond = load_real_reaching_dataset(
-                peri_dir=args.data_dir,
+                peri_dir=peri_dir,
                 process_only=[b_idx],
                 all_controls=False,
+                session=session,
+                sess_dir=sess_dir,
             )
 
             if ds_cond is None or len(ds_cond.unit_ids) == 0 or ds_cond.n_trials == 0:
-                print(f"[IntA Analysis] Skipping BR_{b_idx:03d}: no valid trials or units found.")
+                print(f"[{region_label} Analysis] Skipping BR_{b_idx:03d}: no valid trials or units found.")
                 continue
+            ds_cond.region_label = region_label
 
-            datasets_by_br[b_idx] = ds_cond
             br_tag = ds_cond.get_br_condition_tag()
             cond_dir = out_root / br_tag
             cond_dir.mkdir(parents=True, exist_ok=True)
+            datasets_by_br[b_idx] = ds_cond
+            cond_dirs_by_br[b_idx] = cond_dir
 
             # 1. Condition Statistics
-            print(f"\n[IntA Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
+            print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
             df_stats = compute_inta_population_modulation_stats(ds_cond)
-            csv_path_cond = cond_dir / f"IntA_unit_modulation_stats_{br_tag}.csv"
+            csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
             df_stats.to_csv(csv_path_cond, index=False)
             print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
 
-            active_in_cond = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
-            all_active_uids.update(active_in_cond)
+            n_tot_c = len(df_stats)
+            n_reach_c = int(df_stats["is_reach_modulated"].sum())
+            n_non_c = n_tot_c - n_reach_c
+            print(f"  [{br_tag}] Reach-Modulated Units (MI > 0.1): {n_reach_c}/{n_tot_c} | Non-Reach: {n_non_c}/{n_tot_c}")
 
-            # 2. Condition Single-Unit Profiles & Quality Diagnostics
-            print(f"\n[IntA Analysis] Step 2: Generating single-unit profiles and quality diagnostics for [{br_tag}]...")
+            active_in_cond = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
+
+            # 2. Condition Single-Unit Profiles Split into Batches
+            print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
             single_dir = cond_dir / "single_unit_profiles"
-            quality_dir = cond_dir / "quality_diagnostics"
-            single_dir.mkdir(parents=True, exist_ok=True)
-            quality_dir.mkdir(parents=True, exist_ok=True)
+            batch_reach_dir = single_dir / "reach_modulated"
+            batch_non_reach_dir = single_dir / "non_reach_modulated"
+            batch_reach_dir.mkdir(parents=True, exist_ok=True)
+            batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
 
             units_to_plot = args.units if (args.units is not None and len(args.units) > 0) else ds_cond.unit_ids
             if args.units is None:
-                units_to_plot = active_in_cond if active_in_cond else ds_cond.unit_ids[:25]
+                units_to_plot = active_in_cond if active_in_cond else ds_cond.unit_ids
 
+            uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
+            ephys_extractor.populate_dataset(ds_cond, units_to_plot)
             for uid in units_to_plot:
-                plot_inta_single_unit_profile(ds_cond, uid, single_dir, br_tag=br_tag)
-                out_qual = quality_dir / f"IntA_unit_{uid:03d}_{br_tag}_quality.png"
-                plot_inta_unit_quality_diagnostic(ds_cond, uid, out_qual, analyzer=analyzer, br_tag=br_tag)
+                u_stat = uid_to_stats.get(uid, {})
+                is_reach = u_stat.get("is_reach_modulated", False)
+                dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
+                plot_inta_single_unit_profile(ds_cond, uid, dest_dir, br_tag=br_tag, unit_stats=u_stat)
 
-            # 3. Condition Heatmap (sorted by Target A)
-            print(f"\n[IntA Analysis] Step 3: Generating population firing rate heatmap for [{br_tag}] (-500 to 500 ms, RdBu_r)...")
-            heatmap_png_cond = cond_dir / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.png"
-            heatmap_svg_cond = cond_dir / f"figure_IntA_population_firing_rate_heatmap_{br_tag}.svg"
-            plot_inta_population_firing_rate_heatmap(ds_cond, heatmap_png_cond, z_score=True)
-            plot_inta_population_firing_rate_heatmap(ds_cond, heatmap_svg_cond, z_score=True)
+            # 3. Condition Heatmaps
+            print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
 
-        # 4. Multi-Condition Unified Comparison Figure Generation
-        if len(datasets_by_br) > 1:
-            print("\n" + "=" * 80)
-            print(f"[IntA Analysis] >>> Generating Multi-Condition Comparison Across {len(datasets_by_br)} Conditions...")
-            print("=" * 80)
-            multi_comp_dir = out_root / "multi_condition_comparison"
-            multi_comp_dir.mkdir(parents=True, exist_ok=True)
-            cond_colors = get_condition_palette(list(datasets_by_br.keys()), datasets_by_br)
+            if n_reach_c > 0:
+                hm_r_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
+                plot_inta_population_firing_rate_heatmap(ds_cond, hm_r_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
 
-            all_uids = set()
-            for ds in datasets_by_br.values():
-                all_uids.update(ds.unit_ids)
-            all_uids_sorted = sorted(list(all_uids))
+            if n_non_c > 0:
+                hm_nr_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
+                plot_inta_population_firing_rate_heatmap(ds_cond, hm_nr_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
 
-            if args.units is not None and len(args.units) > 0:
-                multi_units_to_plot = [u for u in args.units if u in all_uids]
-            elif all_active_uids:
-                multi_units_to_plot = sorted(list(all_active_uids))
-            else:
-                multi_units_to_plot = all_uids_sorted[:25]
+        # 4. Cross-Condition Speed Comparison
+        if datasets_by_br:
+            ctrl_candidates = [
+                ds for _, ds in datasets_by_br.items()
+                if ds.condition_type == "control_reach" or "control" in ds.condition_label.lower()
+            ]
+            stim_candidates = [
+                (b_i, ds) for b_i, ds in datasets_by_br.items()
+                if ds not in ctrl_candidates and ds.kinematics.get("speed") is not None
+            ]
 
-            print(f"[IntA Analysis] Generating multi-condition comparison profiles for {len(multi_units_to_plot)} units into: {multi_comp_dir.name}")
-            for uid in multi_units_to_plot:
-                plot_inta_multi_condition_comparison(datasets_by_br, uid, multi_comp_dir, cond_colors)
+            ctrl_ds_ref = ctrl_candidates[0] if ctrl_candidates else None
+            if ctrl_ds_ref is None and stim_candidates:
+                ctrl_ds_ref = load_real_reaching_dataset(
+                    peri_dir=peri_dir,
+                    process_only=None,
+                    all_controls=True,
+                    session=session,
+                    sess_dir=sess_dir,
+                )
+                if (ctrl_ds_ref is None or ctrl_ds_ref.kinematics.get("speed") is None) and (region_label == "IntA" or ctrl_fallback_peri_dir is not None):
+                    ctrl_ds_ref = load_real_reaching_dataset(
+                        peri_dir=ctrl_fallback_peri_dir,
+                        process_only=None,
+                        all_controls=True,
+                        session=session,
+                        sess_dir=sess_dir,
+                    )
 
-    # Clean up any previously generated gallery or population summary figures
+            if ctrl_ds_ref is not None and stim_candidates:
+                print(f"\n[{region_label} Analysis] Step 4: Generating Control vs Stim Speed Comparison (with Control − Stim difference panel)...")
+                all_stim_ds = [ds for _, ds in stim_candidates]
+                comp_png_all = out_root / f"figure_{region_label}_speed_comparison_{cond_tag}.png"
+                plot_inta_speed_comparison(ctrl_ds_ref, all_stim_ds, comp_png_all)
+
+                ctrl_tag_ref = ctrl_ds_ref.get_br_condition_tag()
+                for b_i, s_ds in stim_candidates:
+                    s_tag = s_ds.get_br_condition_tag()
+                    pair_png = cond_dirs_by_br[b_i] / f"figure_{region_label}_speed_comparison_{s_tag}_vs_{ctrl_tag_ref}.png"
+                    plot_inta_speed_comparison(ctrl_ds_ref, [s_ds], pair_png)
+
+
+def main():
+    args = parse_arguments()
+
+    session = args.session or os.environ.get("RCP_SESSION") or (PARAMS.session if PARAMS and hasattr(PARAMS, "session") else "NRR_RW012")
+    sess_dir = resolve_session_dir(session=session, peri_root=args.data_dir) if session else None
+
+    # Determine Blackrock condition filter
+    eval_brs = args.br_idx or (resolve_process_only(params_obj=PARAMS) if "resolve_process_only" in globals() else PROCESS_ONLY)
+    if eval_brs:
+        try:
+            eval_brs = sorted(list(set(int(x) for x in eval_brs)))
+        except Exception:
+            eval_brs = []
+
+    cond_tag = f"cond_{'_'.join(str(c) for c in eval_brs)}" if eval_brs else "all"
+
+    # 1. Run IntA (NPRW) Analysis
+    peri_dir = args.data_dir
+    if peri_dir is None and sess_dir is not None:
+        spk_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting"
+        if cond_tag != "all" and (spk_sort_root / f"PeriStim_sorted_{cond_tag}").exists():
+            peri_dir = spk_sort_root / f"PeriStim_sorted_{cond_tag}"
+            print(f"[IntA Analysis] Using condition-scoped PeriStim directory: {peri_dir.name}")
+        elif (spk_sort_root / "PeriStim_sorted").exists():
+            peri_dir = spk_sort_root / "PeriStim_sorted"
+        elif (sess_dir / "results" / "checkpoints" / "PeriStim").exists():
+            peri_dir = sess_dir / "results" / "checkpoints" / "PeriStim"
+
+    if args.out_dir is not None:
+        out_root = Path(args.out_dir)
+    elif sess_dir and (sess_dir / "results").exists():
+        out_root = sess_dir / "results" / "figures" / "sorted_IntA"
+    elif OUT_BASE is not None:
+        out_root = OUT_BASE / "figures" / "sorted_IntA"
+    else:
+        out_root = REPO_ROOT / "results" / "figures" / "sorted_IntA"
+
+    if cond_tag != "all" and args.out_dir is None:
+        out_root = out_root / cond_tag
+
+    ephys_extractor = UnitEphysExtractor(sess_dir=sess_dir, cond_tag=cond_tag)
+    _run_reaching_analysis_pipeline(
+        session=session,
+        sess_dir=sess_dir,
+        eval_brs=eval_brs,
+        cond_tag=cond_tag,
+        peri_dir=peri_dir,
+        out_root=out_root,
+        ephys_extractor=ephys_extractor,
+        args=args,
+        region_label="IntA",
+    )
+
     for old_name in [
         "figure_all_units_gallery.png",
         "figure2_IntA_peak_firing_time_diagram.png",
@@ -2467,12 +4168,63 @@ def main():
             except Exception:
                 pass
 
-    # Suppressed per user request: focusing exclusively on individual unit profiles per target
-    # (Functions remain defined in script for future reference)
+    # 2. Run Sorted Utah Array (UA) Analysis automatically if PeriStim_sorted_UA checkpoints exist
+    if args.data_dir is None and sess_dir is not None:
+        ua_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting_ua"
+        if ua_sort_root.exists():
+            ua_peri_base = None
+            if cond_tag != "all" and (ua_sort_root / f"PeriStim_sorted_UA_{cond_tag}").exists():
+                ua_peri_base = ua_sort_root / f"PeriStim_sorted_UA_{cond_tag}"
+            elif (ua_sort_root / "PeriStim_sorted_UA").exists():
+                ua_peri_base = ua_sort_root / "PeriStim_sorted_UA"
+
+            if ua_peri_base is not None:
+                ua_peri_all_base = (ua_sort_root / "PeriStim_sorted_UA") if (ua_sort_root / "PeriStim_sorted_UA").exists() else None
+                requested_arrays = args.ua_arrays
+                if not requested_arrays and os.environ.get("RCP_UA_ARRAYS"):
+                    requested_arrays = [a.strip() for a in os.environ["RCP_UA_ARRAYS"].replace(";", ",").split(",") if a.strip()]
+
+                avail_array_dirs = [d for d in sorted(ua_peri_base.iterdir()) if d.is_dir() and not d.name.startswith(".")]
+                if requested_arrays:
+                    req_low = {a.lower() for a in requested_arrays}
+                    if "all" not in req_low:
+                        avail_array_dirs = [d for d in avail_array_dirs if d.name.lower() in req_low]
+
+                for arr_dir in avail_array_dirs:
+                    arr_name = arr_dir.name
+                    ua_out_root = (
+                        Path(args.out_dir) / f"UA_{arr_name}"
+                        if args.out_dir is not None
+                        else sess_dir / "results" / "figures" / "sorted_UA" / arr_name / (cond_tag if cond_tag != "all" else "")
+                    )
+                    ua_concat_cands: List[Path] = []
+                    for port in ("A", "B"):
+                        if cond_tag != "all":
+                            ua_concat_cands.append(ua_sort_root / f"UA_{arr_name}_port{port}_{cond_tag}")
+                        ua_concat_cands.append(ua_sort_root / f"UA_{arr_name}_port{port}")
+                    ua_extractor = UnitEphysExtractor(
+                        sess_dir=sess_dir,
+                        cond_tag=cond_tag,
+                        concat_candidates_override=ua_concat_cands,
+                    )
+                    ua_fallback_dir = (ua_peri_all_base / arr_name) if (ua_peri_all_base and (ua_peri_all_base / arr_name).exists()) else None
+                    print(f"\n[{arr_name} Analysis] Detected sorted UA checkpoints -> {arr_dir}")
+                    _run_reaching_analysis_pipeline(
+                        session=session,
+                        sess_dir=sess_dir,
+                        eval_brs=eval_brs,
+                        cond_tag=cond_tag,
+                        peri_dir=arr_dir,
+                        out_root=ua_out_root,
+                        ephys_extractor=ua_extractor,
+                        args=args,
+                        region_label=arr_name,
+                        ctrl_fallback_peri_dir=ua_fallback_dir,
+                    )
 
     print("\n" + "=" * 80)
-    print(" INTA REACHING ANALYSIS COMPLETED SUCCESSFULLY!")
-    print(f" View figures in: {out_root}")
+    print(" REACHING ANALYSIS COMPLETED SUCCESSFULLY!")
+    print(f" View IntA figures in: {out_root}")
     print("=" * 80)
 
 

@@ -1,0 +1,10 @@
+================================================================================
+VELES RUN START: 12/08/2026 13:14:13
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/sort_nprw_kilosort4.py
+================================================================================
+[12/08/2026 13:14:13] [NRR_RW012] [preprocessing_scripts/sort_nprw_kilosort4.py] IN-PROGRESS
+[12/08/2026 13:54:23] [NRR_RW012] [preprocessing_scripts/sort_nprw_kilosort4.py] FINISHED: 12/08/2026 13:54:23

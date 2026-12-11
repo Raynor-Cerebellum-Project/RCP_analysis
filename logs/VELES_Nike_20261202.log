@@ -1,0 +1,27 @@
+================================================================================
+VELES RUN START: 12/02/2026 11:05:17
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 12]
+Scripts:
+  - preprocessing_scripts/sort_nprw_kilosort4.py
+  - preprocessing_scripts/segment_sorted_units_by_condition.py
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/02/2026 11:05:17] [NRR_RW012] [preprocessing_scripts/sort_nprw_kilosort4.py] IN-PROGRESS
+[12/02/2026 11:06:38] [NRR_RW012] [preprocessing_scripts/sort_nprw_kilosort4.py] FINISHED: 12/02/2026 11:06:38
+[12/02/2026 11:06:38] [NRR_RW012] [preprocessing_scripts/segment_sorted_units_by_condition.py] IN-PROGRESS
+[12/02/2026 11:06:45] [NRR_RW012] [preprocessing_scripts/segment_sorted_units_by_condition.py] FINISHED: 12/02/2026 11:06:45
+[12/02/2026 11:06:45] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/02/2026 11:11:25] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/02/2026 11:11:25
+
+================================================================================
+VELES RUN START: 12/02/2026 12:03:29
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/02/2026 12:03:29] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/02/2026 12:10:40] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/02/2026 12:10:40

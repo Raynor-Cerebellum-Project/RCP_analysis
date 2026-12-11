@@ -1,0 +1,10 @@
+================================================================================
+VELES RUN START: 12/10/2026 15:09:57
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 15:09:57] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/10/2026 15:17:30] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/10/2026 15:17:30

@@ -183,6 +183,27 @@ def _log(msg: str) -> None:
     print(f"[3d_kinematics] {msg}")
 
 
+def find_keypoint_indices(names: Sequence[str], keypoint_base: str = "middle") -> Tuple[Optional[int], Optional[int]]:
+    """
+    Find column indices corresponding to keypoint_base_x and keypoint_base_y
+    in a list of body part labels (matching plot_inta_reaching.py).
+    """
+    clean_names = [str(n).lower().strip() for n in names]
+    for base in [keypoint_base, "middle", "middle_finger", "wrist", "hand"]:
+        x_name = f"{base}_x"
+        y_name = f"{base}_y"
+        idx_x = None
+        idx_y = None
+        for i, name in enumerate(clean_names):
+            if name == x_name or name.endswith(f"_{x_name}"):
+                idx_x = i
+            elif name == y_name or name.endswith(f"_{y_name}"):
+                idx_y = i
+        if idx_x is not None and idx_y is not None:
+            return idx_x, idx_y
+    return None, None
+
+
 def slice_trajectory_to_window(
     x: np.ndarray,
     y: np.ndarray,
@@ -770,13 +791,22 @@ def find_3d_dlc_csv(
     if not dlc_3d_root.exists():
         return None
 
+    base_sess = re.sub(r"_\d{6}_\d{6}$", "", str(session)).strip("_")
     candidate_patterns = [
         f"{session}_{vid_idx:03d}*DLC_3D*.csv",
-        f"*{vid_idx:03d}*DLC_3D*.csv",
+        f"{base_sess}_{vid_idx:03d}*DLC_3D*.csv",
+        f"{session}_BR_{br_idx:03d}*DLC_3D*.csv",
+        f"{base_sess}_BR_{br_idx:03d}*DLC_3D*.csv",
+        f"*_{vid_idx:03d}_*DLC_3D*.csv",
+        f"*_{vid_idx:03d}DLC_3D*.csv",
+        f"*_BR_{br_idx:03d}*DLC_3D*.csv",
         f"*BR_{br_idx:03d}*DLC_3D*.csv",
-        f"*BR_{br_idx}*DLC_3D*.csv",
         f"{session}_{vid_idx:03d}*DLC_3D*.h5",
-        f"*{vid_idx:03d}*DLC_3D*.h5",
+        f"{base_sess}_{vid_idx:03d}*DLC_3D*.h5",
+        f"*_{vid_idx:03d}_*DLC_3D*.h5",
+        f"*_{vid_idx:03d}DLC_3D*.h5",
+        f"*_BR_{br_idx:03d}*DLC_3D*.h5",
+        f"*BR_{br_idx:03d}*DLC_3D*.h5",
     ]
 
     for pat in candidate_patterns:
@@ -900,14 +930,22 @@ def segment_condition_3d_reaches(
             continue
 
         t_desired = t_ev + rel_t
+        win_span = max(float(t_desired[-1] - t_desired[0]), 1.0)
 
         for s_data, out_arr in [(x_series, x_all), (y_series, y_all), (z_series, z_all)]:
             valid_pts = good_t & np.isfinite(s_data)
             if np.sum(valid_pts) >= 2:
-                # Nearest boundary clamp prevents artificial NaNs at edges of reach window
+                t_vp = frame_t_ms[valid_pts]
+                t_min, t_max = float(t_vp[0]), float(t_vp[-1])
+                overlap = min(float(t_desired[-1]), t_max) - max(float(t_desired[0]), t_min)
+                if overlap < 0.25 * win_span or not (t_min - 50.0 <= t_ev <= t_max + 50.0):
+                    out_arr[i, :] = np.nan
+                    valid_mask[i] = False
+                    continue
+                # Nearest boundary clamp prevents artificial NaNs at slight edges of reach window
                 out_arr[i, :] = np.interp(
                     t_desired,
-                    frame_t_ms[valid_pts],
+                    t_vp,
                     s_data[valid_pts],
                     left=s_data[valid_pts][0],
                     right=s_data[valid_pts][-1],
@@ -978,8 +1016,20 @@ def process_single_trial_3d(
     # Smoothed 3D distance from starting baseline rest position
     dist_smooth = np.sqrt((x_smooth - x0_s) ** 2 + (y_smooth - y0_s) ** 2 + (z_smooth - z0_s) ** 2)
 
-    # 3D Velocity (mm/ms or units/ms)
-    velocity = np.gradient(dist_smooth, dt)
+    # Convert dt (ms) to seconds for velocity/speed in physical cm/s
+    # Note: Coordinates and distances are in mm, so (mm / s) / 10.0 = cm/s
+    dt_s = dt / 1000.0 if dt > 0 else 0.01
+
+    velocity = np.gradient(dist_smooth, dt)  # retained for backward compatibility
+
+    # 1. 3D Tangential Velocity vector components and Tangential Speed (cm/s)
+    vx_3d = (np.gradient(x_smooth, dt_s) / 10.0) if dt_s > 0 else np.zeros_like(x_smooth)
+    vy_3d = (np.gradient(y_smooth, dt_s) / 10.0) if dt_s > 0 else np.zeros_like(y_smooth)
+    vz_3d = (np.gradient(z_smooth, dt_s) / 10.0) if dt_s > 0 else np.zeros_like(z_smooth)
+    speed_tangential = np.sqrt(vx_3d**2 + vy_3d**2 + vz_3d**2)
+
+    # 2. 2D Planar Speed in Task Space (Forward-Lateral plane, cm/s)
+    speed_planar_xy = np.sqrt(vx_3d**2 + vy_3d**2)
 
     return {
         "x_raw": x,
@@ -991,6 +1041,11 @@ def process_single_trial_3d(
         "dist_raw": dist_raw,
         "dist_smooth": dist_smooth,
         "velocity": velocity,
+        "speed_tangential": speed_tangential,
+        "speed_planar_xy": speed_planar_xy,
+        "vx": vx_3d,
+        "vy": vy_3d,
+        "vz": vz_3d,
         "dt": dt,
     }
 
@@ -1004,6 +1059,7 @@ def process_condition_3d(
     metadata: Dict[str, Any],
     only_post_zero: Optional[bool] = None,
     plot_window: Optional[Tuple[Optional[float], Optional[float]]] = None,
+    spd_2d_cam_all: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Process all segmented 3D reaching trials for one condition.
@@ -1022,6 +1078,9 @@ def process_condition_3d(
     dist_norm = np.full((n_trials, n_times), np.nan, dtype=float)
     scale_factors = np.full(n_trials, np.nan, dtype=float)
 
+    speed_tangential_all = np.full((n_trials, n_times), np.nan, dtype=float)
+    speed_planar_all = np.full((n_trials, n_times), np.nan, dtype=float)
+
     for i in range(n_trials):
         if not valid_mask[i]:
             continue
@@ -1033,6 +1092,8 @@ def process_condition_3d(
             dist_raw_all[i] = res["dist_raw"]
             dist_smooth_all[i] = res["dist_smooth"]
             dist_norm[i], scale_factors[i] = normalize_trace(dist_smooth_all[i])
+            speed_tangential_all[i] = res["speed_tangential"]
+            speed_planar_all[i] = res["speed_planar_xy"]
         except Exception as e:
             _log(f"Warning: Trial {i} failed in process_single_trial_3d: {e}")
             valid_mask[i] = False
@@ -1050,6 +1111,27 @@ def process_condition_3d(
         ci_summary = mean_ci95_trace_summary(valid_dist, time=t_axis)
         dist_ci_lower = ci_summary["ci_lower"] if ci_summary else dist_mean - 1.96 * dist_sem
         dist_ci_upper = ci_summary["ci_upper"] if ci_summary else dist_mean + 1.96 * dist_sem
+
+        # Speed summaries across valid reaches (in physical cm/s)
+        val_spd_tan = speed_tangential_all[valid_mask]
+        spd_tan_mean = np.nanmean(val_spd_tan, axis=0)
+        spd_tan_std = np.nanstd(val_spd_tan, axis=0, ddof=1) if n_valid > 1 else np.zeros(n_times)
+        spd_tan_sem = spd_tan_std / np.sqrt(np.maximum(1, np.sum(np.isfinite(val_spd_tan), axis=0)))
+
+        val_spd_pln = speed_planar_all[valid_mask]
+        spd_pln_mean = np.nanmean(val_spd_pln, axis=0)
+        spd_pln_std = np.nanstd(val_spd_pln, axis=0, ddof=1) if n_valid > 1 else np.zeros(n_times)
+        spd_pln_sem = spd_pln_std / np.sqrt(np.maximum(1, np.sum(np.isfinite(val_spd_pln), axis=0)))
+
+        if spd_2d_cam_all is not None and spd_2d_cam_all.shape == (n_trials, n_times):
+            val_spd_2d = spd_2d_cam_all[valid_mask]
+            spd_2d_mean = np.nanmean(val_spd_2d, axis=0)
+            spd_2d_std = np.nanstd(val_spd_2d, axis=0, ddof=1) if n_valid > 1 else np.zeros(n_times)
+            spd_2d_sem = spd_2d_std / np.sqrt(np.maximum(1, np.sum(np.isfinite(val_spd_2d), axis=0)))
+        else:
+            spd_2d_mean = np.full(n_times, np.nan)
+            spd_2d_std = np.full(n_times, np.nan)
+            spd_2d_sem = np.full(n_times, np.nan)
     else:
         dist_median = np.full(n_times, np.nan)
         dist_mean = np.full(n_times, np.nan)
@@ -1057,6 +1139,15 @@ def process_condition_3d(
         dist_sem = np.full(n_times, np.nan)
         dist_ci_lower = np.full(n_times, np.nan)
         dist_ci_upper = np.full(n_times, np.nan)
+        spd_tan_mean = np.full(n_times, np.nan)
+        spd_tan_std = np.full(n_times, np.nan)
+        spd_tan_sem = np.full(n_times, np.nan)
+        spd_pln_mean = np.full(n_times, np.nan)
+        spd_pln_std = np.full(n_times, np.nan)
+        spd_pln_sem = np.full(n_times, np.nan)
+        spd_2d_mean = np.full(n_times, np.nan)
+        spd_2d_std = np.full(n_times, np.nan)
+        spd_2d_sem = np.full(n_times, np.nan)
 
     # Slice output traces according to master plot_window (defaulting to PLOT_WINDOW_MS)
     # Note: Pre-0 buffer was retained above for filter warm-up and rest-bar baseline anchoring.
@@ -1091,6 +1182,19 @@ def process_condition_3d(
         dist_sem_out = dist_sem[window_mask]
         dist_ci_lower_out = dist_ci_lower[window_mask]
         dist_ci_upper_out = dist_ci_upper[window_mask]
+
+        speed_tangential_out = speed_tangential_all[:, window_mask]
+        speed_planar_out = speed_planar_all[:, window_mask]
+        spd_tan_mean_out = spd_tan_mean[window_mask]
+        spd_tan_std_out = spd_tan_std[window_mask]
+        spd_tan_sem_out = spd_tan_sem[window_mask]
+        spd_pln_mean_out = spd_pln_mean[window_mask]
+        spd_pln_std_out = spd_pln_std[window_mask]
+        spd_pln_sem_out = spd_pln_sem[window_mask]
+        spd_2d_cam_out = (spd_2d_cam_all[:, window_mask]) if spd_2d_cam_all is not None else None
+        spd_2d_mean_out = spd_2d_mean[window_mask]
+        spd_2d_std_out = spd_2d_std[window_mask]
+        spd_2d_sem_out = spd_2d_sem[window_mask]
     else:
         t_axis_out = t_axis
         x_raw_out = x_all
@@ -1109,6 +1213,19 @@ def process_condition_3d(
         dist_ci_lower_out = dist_ci_lower
         dist_ci_upper_out = dist_ci_upper
 
+        speed_tangential_out = speed_tangential_all
+        speed_planar_out = speed_planar_all
+        spd_tan_mean_out = spd_tan_mean
+        spd_tan_std_out = spd_tan_std
+        spd_tan_sem_out = spd_tan_sem
+        spd_pln_mean_out = spd_pln_mean
+        spd_pln_std_out = spd_pln_std
+        spd_pln_sem_out = spd_pln_sem
+        spd_2d_cam_out = spd_2d_cam_all
+        spd_2d_mean_out = spd_2d_mean
+        spd_2d_std_out = spd_2d_std
+        spd_2d_sem_out = spd_2d_sem
+
     out = {
         "aligned_time": t_axis_out,
         "x_raw_all": x_raw_out,
@@ -1118,7 +1235,7 @@ def process_condition_3d(
         "y_smooth_all": y_smooth_out,
         "z_smooth_all": z_smooth_out,
         "dist_raw_all": dist_raw_out,
-        "dist_smooth_all": dist_smooth_out,
+        "dist_smooth_all": dist_smooth_all,
         "dist_norm": dist_norm_out,
         "scale_factors": scale_factors,
         "dist_median": dist_median_out,
@@ -1127,6 +1244,19 @@ def process_condition_3d(
         "dist_sem": dist_sem_out,
         "dist_ci_lower": dist_ci_lower_out,
         "dist_ci_upper": dist_ci_upper_out,
+        # Physical 3D tangential & 2D planar speeds in cm/s
+        "speed_tangential_all": speed_tangential_out,
+        "speed_tangential_mean": spd_tan_mean_out,
+        "speed_tangential_std": spd_tan_std_out,
+        "speed_tangential_sem": spd_tan_sem_out,
+        "speed_planar_all": speed_planar_out,
+        "speed_planar_mean": spd_pln_mean_out,
+        "speed_planar_std": spd_pln_std_out,
+        "speed_planar_sem": spd_pln_sem_out,
+        "speed_2d_cam_all": spd_2d_cam_out,
+        "speed_2d_cam_mean": spd_2d_mean_out,
+        "speed_2d_cam_std": spd_2d_std_out,
+        "speed_2d_cam_sem": spd_2d_sem_out,
         "n_valid": n_valid,
         "n_total": n_trials,
         "valid_mask": valid_mask,
@@ -1138,6 +1268,9 @@ def process_condition_3d(
         "y_smooth_all_full": y_smooth_all,
         "z_smooth_all_full": z_smooth_all,
         "dist_norm_full": dist_norm,
+        "speed_tangential_all_full": speed_tangential_all,
+        "speed_planar_all_full": speed_planar_all,
+        "speed_2d_cam_all_full": spd_2d_cam_all,
     }
     out.update(metadata)
     return out
@@ -1264,6 +1397,162 @@ def _resample_condition_by_progress_3d(
         & np.all(np.isfinite(z_prog), axis=1)
     )
     return progress_grid, x_prog[finite], y_prog[finite], z_prog[finite]
+
+
+def compute_reach_milestones_and_endpoints_3d(
+    y_traces: np.ndarray,
+    spd_traces: np.ndarray,
+    t_axis: np.ndarray,
+    metadata: Dict[str, Any],
+    raw_trial_indices: Optional[Sequence[int]] = None,
+    min_arrival_ms: float = 100.0,
+    outlier_thresh_ms: float = 150.0,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Computes physical touchscreen arrival endpoints and 3D kinematic milestones
+    (peak acceleration, peak speed, peak deceleration, touch endpoint / reach duration)
+    per trial and per condition.
+    Matches the exact forward-Y reach arrival criteria used in plot_behavioral_rsa.py.
+    """
+    n_trials = len(y_traces)
+    dt_s = float(np.nanmedian(np.diff(t_axis))) / 1000.0 if len(t_axis) > 1 else 0.010
+
+    trial_records: List[Dict[str, Any]] = []
+    t_end_list: List[float] = []
+    completed_flags: List[bool] = []
+
+    for i in range(n_trials):
+        y_tr = y_traces[i]
+        s_tr = spd_traces[i]
+        raw_idx = int(raw_trial_indices[i]) if (raw_trial_indices is not None and i < len(raw_trial_indices)) else i
+
+        if not np.any(np.isfinite(y_tr)):
+            continue
+
+        # 1. Physical Touchscreen Arrival / Touch Endpoint
+        # Candidate window: forward excursion at or after min_arrival_ms (100 ms) up to 600 ms
+        cand_mask = (t_axis >= min_arrival_ms) & (t_axis <= 600.0) & np.isfinite(y_tr)
+        if np.any(cand_mask):
+            cand_indices = np.where(cand_mask)[0]
+            k_max = int(cand_indices[np.nanargmax(y_tr[cand_indices])])
+        else:
+            cand_pos = np.where((t_axis >= 0.0) & np.isfinite(y_tr))[0]
+            k_max = int(cand_pos[np.nanargmax(y_tr[cand_pos])]) if len(cand_pos) > 0 else int(np.nanargmax(y_tr))
+
+        t_endpoint = float(t_axis[k_max])
+        y_touch_peak = float(y_tr[k_max])
+        reach_dur = max(0.0, t_endpoint)  # aligned to t = 0 (IR beam crossing)
+        is_completed = bool(t_endpoint >= min_arrival_ms and k_max >= 2)
+
+        # 2. Peak 3D Tangential Speed
+        # Searched between reach start (t = 0) and touch endpoint
+        spd_search_end = max(t_endpoint, 150.0)
+        spd_m = (t_axis >= 0.0) & (t_axis <= spd_search_end) & np.isfinite(s_tr)
+        if np.any(spd_m):
+            k_spd = int(np.where(spd_m)[0][np.nanargmax(s_tr[spd_m])])
+            t_pk_spd = float(t_axis[k_spd])
+            pk_spd_val = float(s_tr[k_spd])
+        else:
+            t_pk_spd = 120.0
+            pk_spd_val = float(np.nanmax(s_tr)) if np.any(np.isfinite(s_tr)) else 0.0
+
+        # 3. Peak Acceleration (dv/dt onset before peak speed)
+        s_clean = np.nan_to_num(s_tr, nan=0.0)
+        acc_tr = np.gradient(s_clean, dt_s)  # cm / s^2
+        acc_m = (t_axis >= -100.0) & (t_axis <= t_pk_spd) & np.isfinite(acc_tr)
+        if np.any(acc_m):
+            k_acc = int(np.where(acc_m)[0][np.nanargmax(acc_tr[acc_m])])
+            t_pk_acc = float(t_axis[k_acc])
+            pk_acc_val = float(acc_tr[k_acc])
+        else:
+            t_pk_acc = max(0.0, t_pk_spd * 0.45)
+            pk_acc_val = 0.0
+
+        # 4. Peak Deceleration (-dv/dt slowing down to touch contact)
+        dec_m = (t_axis >= t_pk_spd) & (t_axis <= min(t_endpoint + 60.0, 550.0)) & np.isfinite(acc_tr)
+        if np.any(dec_m):
+            k_dec = int(np.where(dec_m)[0][np.nanargmin(acc_tr[dec_m])])
+            t_pk_dec = float(t_axis[k_dec])
+            pk_dec_val = float(acc_tr[k_dec])
+        else:
+            t_pk_dec = t_pk_spd + (t_endpoint - t_pk_spd) * 0.55
+            pk_dec_val = 0.0
+
+        trial_records.append({
+            "session": metadata.get("session", ""),
+            "target": str(metadata.get("target", "")).upper(),
+            "br_idx": int(metadata.get("br_idx", -1)),
+            "cond_str": metadata.get("cond_str", ""),
+            "is_control": bool(metadata.get("is_control", False)),
+            "pulse_count": metadata.get("pulse_count"),
+            "stim_freq_hz": metadata.get("stim_freq_hz"),
+            "stim_dur_nominal_ms": metadata.get("stim_dur_nominal_ms"),
+            "trial_local_idx": i,
+            "trial_raw_idx": raw_idx,
+            "t_peak_accel_ms": t_pk_acc,
+            "peak_accel_cm_s2": pk_acc_val,
+            "t_peak_speed_ms": t_pk_spd,
+            "peak_speed_cm_s": pk_spd_val,
+            "t_peak_decel_ms": t_pk_dec,
+            "peak_decel_cm_s2": pk_dec_val,
+            "t_endpoint_ms": t_endpoint,
+            "reach_duration_ms": reach_dur,
+            "y_touch_peak_mm": y_touch_peak,
+            "is_completed_reach": is_completed,
+            "is_arrival_outlier": False,  # Updated below
+        })
+        t_end_list.append(t_endpoint)
+        completed_flags.append(is_completed)
+
+    # Condition-level Outlier Rejection (matching plot_behavioral_rsa.py)
+    # Reaches deviating by > 150 ms from condition median arrival are flagged as outliers
+    t_end_arr = np.array(t_end_list)
+    comp_arr = np.array(completed_flags, dtype=bool)
+
+    if np.any(comp_arr):
+        initial_med_t = float(np.nanmedian(t_end_arr[comp_arr]))
+        outliers = np.abs(t_end_arr - initial_med_t) > outlier_thresh_ms
+    else:
+        initial_med_t = float(np.nanmedian(t_end_arr)) if len(t_end_arr) > 0 else 350.0
+        outliers = np.zeros(len(t_end_arr), dtype=bool)
+
+    for i, rec in enumerate(trial_records):
+        if outliers[i]:
+            rec["is_arrival_outlier"] = True
+
+    clean_mask = comp_arr & (~outliers)
+    if not np.any(clean_mask):
+        clean_mask = comp_arr if np.any(comp_arr) else np.ones(len(trial_records), dtype=bool)
+
+    clean_t_end = [rec["t_endpoint_ms"] for i, rec in enumerate(trial_records) if clean_mask[i]]
+    clean_t_spd = [rec["t_peak_speed_ms"] for i, rec in enumerate(trial_records) if clean_mask[i]]
+    clean_t_acc = [rec["t_peak_accel_ms"] for i, rec in enumerate(trial_records) if clean_mask[i]]
+    clean_t_dec = [rec["t_peak_decel_ms"] for i, rec in enumerate(trial_records) if clean_mask[i]]
+    clean_spd_val = [rec["peak_speed_cm_s"] for i, rec in enumerate(trial_records) if clean_mask[i]]
+
+    summary_record: Dict[str, Any] = {
+        "session": metadata.get("session", ""),
+        "target": str(metadata.get("target", "")).upper(),
+        "br_idx": int(metadata.get("br_idx", -1)),
+        "cond_str": metadata.get("cond_str", ""),
+        "is_control": bool(metadata.get("is_control", False)),
+        "pulse_count": metadata.get("pulse_count"),
+        "stim_freq_hz": metadata.get("stim_freq_hz"),
+        "stim_dur_nominal_ms": metadata.get("stim_dur_nominal_ms"),
+        "n_total_trials": len(trial_records),
+        "n_completed_trials": int(np.sum(comp_arr)),
+        "n_clean_trials": len(clean_t_end),
+        "median_t_peak_accel_ms": float(np.nanmedian(clean_t_acc)) if clean_t_acc else 60.0,
+        "median_t_peak_speed_ms": float(np.nanmedian(clean_t_spd)) if clean_t_spd else 120.0,
+        "median_t_peak_decel_ms": float(np.nanmedian(clean_t_dec)) if clean_t_dec else 220.0,
+        "median_t_endpoint_ms": float(np.nanmedian(clean_t_end)) if clean_t_end else 350.0,
+        "median_reach_duration_ms": float(np.nanmedian(clean_t_end)) if clean_t_end else 350.0,
+        "mean_t_endpoint_ms": float(np.nanmean(clean_t_end)) if clean_t_end else 350.0,
+        "sem_t_endpoint_ms": float(np.nanstd(clean_t_end) / np.sqrt(max(len(clean_t_end), 1))) if clean_t_end else 0.0,
+        "median_peak_speed_cm_s": float(np.nanmedian(clean_spd_val)) if clean_spd_val else 0.0,
+    }
+
+    return trial_records, summary_record
 
 
 def compute_variability_metrics_3d(
@@ -2152,6 +2441,398 @@ def plot_interactive_3d_trajectories(
     return fig
 
 
+def plot_single_condition_speed_comparison(
+    cond_proc: Dict[str, Any],
+    cond_num: int,
+    target: str,
+    save_path: Optional[Path] = None,
+) -> Optional[plt.Figure]:
+    """
+    Generate a 4-panel per-condition diagnostic figure showing single-trial
+    speed trajectories and direct comparisons between 3D Tangential and 2D Planar Speed:
+      - Panel 1 (Top-Left): 3D Tangential Speed (trials + mean).
+      - Panel 2 (Top-Right): 2D Planar Speed (trials + mean).
+      - Panel 3 (Bottom-Left): Comparison of Mean +/- STD (3D Tangential vs 2D Planar).
+      - Panel 4 (Bottom-Right): Comparison of Mean +/- SEM (3D Tangential vs 2D Planar).
+    Note: Saves strictly as PNG without generating SVG files.
+    """
+    time = cond_proc.get("aligned_time")
+    if time is None or len(time) == 0:
+        return None
+
+    valid_mask = cond_proc["valid_mask"]
+    n_valid = cond_proc["n_valid"]
+    if n_valid == 0:
+        return None
+
+    fig, axes = plt.subplots(nrows=2, ncols=2, figsize=(16, 10))
+    ax1 = axes[0, 0]
+    ax2 = axes[0, 1]
+    ax3 = axes[1, 0]
+    ax4 = axes[1, 1]
+
+    spd_tan = cond_proc.get("speed_tangential_all")
+    spd_tan_m = cond_proc.get("speed_tangential_mean")
+    spd_tan_std = cond_proc.get("speed_tangential_std")
+    spd_tan_sem = cond_proc.get("speed_tangential_sem")
+
+    spd_pln = cond_proc.get("speed_planar_all")
+    spd_pln_m = cond_proc.get("speed_planar_mean")
+    spd_pln_std = cond_proc.get("speed_planar_std")
+    spd_pln_sem = cond_proc.get("speed_planar_sem")
+
+    t_start = PLOT_WINDOW_MS[0] if (PLOT_WINDOW_MS and PLOT_WINDOW_MS[0] is not None) else float(time[0])
+    t_end = PLOT_WINDOW_MS[1] if (PLOT_WINDOW_MS and PLOT_WINDOW_MS[1] is not None) else float(time[-1])
+
+    # -------------------------------------------------------------------------
+    # Panel 1 (Top-Left): 3D Tangential Speed (Trials + Mean)
+    # -------------------------------------------------------------------------
+    if spd_tan is not None:
+        for i in range(len(spd_tan)):
+            if valid_mask[i]:
+                ax1.plot(time, spd_tan[i], color="gray", alpha=0.35, lw=0.8)
+    if spd_tan_m is not None:
+        ax1.plot(time, spd_tan_m, color="#1f77b4", lw=2.4, label="Mean 3D Tangential")
+        pk_tan_idx = int(np.nanargmax(spd_tan_m)) if np.any(np.isfinite(spd_tan_m)) else 0
+        t_pk_tan = time[pk_tan_idx]
+        v_pk_tan = spd_tan_m[pk_tan_idx]
+        ax1.scatter([t_pk_tan], [v_pk_tan], color="#1f77b4", s=45, zorder=5)
+        ax1.axvline(t_pk_tan, color="#1f77b4", linestyle=":", lw=1.2, label=f"Peak: {v_pk_tan:.1f} cm/s @ {t_pk_tan:.0f} ms")
+    else:
+        t_pk_tan, v_pk_tan = 0.0, 0.0
+
+    ax1.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax1.axvspan(-100, 50, color="gray", alpha=0.08)
+    ax1.set_xlim(t_start, t_end)
+    ax1.set_ylim(bottom=0)
+    ax1.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax1.set_ylabel("3D Tangential Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax1.set_title("1. 3D Tangential Speed (s_3D = sqrt(vx^2 + vy^2 + vz^2))", fontsize=11, fontweight="bold")
+    ax1.legend(loc="upper left", frameon=False, fontsize=8.5)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    # -------------------------------------------------------------------------
+    # Panel 2 (Top-Right): 2D Planar Speed (Trials + Mean)
+    # -------------------------------------------------------------------------
+    if spd_pln is not None:
+        for i in range(len(spd_pln)):
+            if valid_mask[i]:
+                ax2.plot(time, spd_pln[i], color="gray", alpha=0.35, lw=0.8)
+    if spd_pln_m is not None:
+        ax2.plot(time, spd_pln_m, color="#2ca02c", lw=2.4, label="Mean 2D Planar")
+        pk_pln_idx = int(np.nanargmax(spd_pln_m)) if np.any(np.isfinite(spd_pln_m)) else 0
+        t_pk_pln = time[pk_pln_idx]
+        v_pk_pln = spd_pln_m[pk_pln_idx]
+        ax2.scatter([t_pk_pln], [v_pk_pln], color="#2ca02c", s=45, marker="^", zorder=5)
+        ax2.axvline(t_pk_pln, color="#2ca02c", linestyle=":", lw=1.2, label=f"Peak: {v_pk_pln:.1f} cm/s @ {t_pk_pln:.0f} ms")
+    else:
+        t_pk_pln, v_pk_pln = 0.0, 0.0
+
+    ax2.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax2.axvspan(-100, 50, color="gray", alpha=0.08)
+    ax2.set_xlim(t_start, t_end)
+    ax2.set_ylim(bottom=0)
+    ax2.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax2.set_ylabel("2D Planar Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax2.set_title("2. 2D Planar Speed (s_2D = sqrt(vx^2 + vy^2))", fontsize=11, fontweight="bold")
+    ax2.legend(loc="upper left", frameon=False, fontsize=8.5)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    # -------------------------------------------------------------------------
+    # Panel 3 (Bottom-Left): Comparison of Mean +/- STD
+    # -------------------------------------------------------------------------
+    if spd_tan_m is not None:
+        ax3.plot(time, spd_tan_m, color="#1f77b4", lw=2.4, label="3D Tangential (Mean +/- 1 STD)")
+        if spd_tan_std is not None and np.any(np.isfinite(spd_tan_std)):
+            ax3.fill_between(time, np.maximum(0, spd_tan_m - spd_tan_std), spd_tan_m + spd_tan_std, color="#1f77b4", alpha=0.18, lw=0)
+    if spd_pln_m is not None:
+        ax3.plot(time, spd_pln_m, color="#2ca02c", lw=2.2, linestyle="-.", label="2D Planar (Mean +/- 1 STD)")
+        if spd_pln_std is not None and np.any(np.isfinite(spd_pln_std)):
+            ax3.fill_between(time, np.maximum(0, spd_pln_m - spd_pln_std), spd_pln_m + spd_pln_std, color="#2ca02c", alpha=0.18, lw=0)
+
+    ax3.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax3.axvspan(-100, 50, color="gray", alpha=0.10, label="Lift Phase (Z elevation)")
+    ax3.set_xlim(t_start, t_end)
+    ax3.set_ylim(bottom=0)
+    ax3.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax3.set_ylabel("Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax3.set_title("3. Direct Comparison: Mean +/- STD (3D Tangential vs. 2D Planar)", fontsize=11, fontweight="bold")
+    ax3.legend(loc="upper right", frameon=False, fontsize=8.5)
+    ax3.spines["top"].set_visible(False)
+    ax3.spines["right"].set_visible(False)
+
+    # -------------------------------------------------------------------------
+    # Panel 4 (Bottom-Right): Comparison of Mean +/- SEM
+    # -------------------------------------------------------------------------
+    if spd_tan_m is not None:
+        ax4.plot(time, spd_tan_m, color="#1f77b4", lw=2.5, label=f"3D Tangential ({v_pk_tan:.1f} cm/s)")
+        if spd_tan_sem is not None and np.any(np.isfinite(spd_tan_sem)):
+            ax4.fill_between(time, np.maximum(0, spd_tan_m - spd_tan_sem), spd_tan_m + spd_tan_sem, color="#1f77b4", alpha=0.25, lw=0)
+        ax4.scatter([t_pk_tan], [v_pk_tan], color="#1f77b4", s=45, zorder=5)
+        ax4.axvline(t_pk_tan, color="#1f77b4", linestyle=":", lw=1.2, alpha=0.7)
+
+    if spd_pln_m is not None:
+        ax4.plot(time, spd_pln_m, color="#2ca02c", lw=2.2, linestyle="-.", label=f"2D Planar ({v_pk_pln:.1f} cm/s)")
+        if spd_pln_sem is not None and np.any(np.isfinite(spd_pln_sem)):
+            ax4.fill_between(time, np.maximum(0, spd_pln_m - spd_pln_sem), spd_pln_m + spd_pln_sem, color="#2ca02c", alpha=0.25, lw=0)
+        ax4.scatter([t_pk_pln], [v_pk_pln], color="#2ca02c", s=45, marker="^", zorder=5)
+        ax4.axvline(t_pk_pln, color="#2ca02c", linestyle=":", lw=1.2, alpha=0.7)
+
+    if "speed_2d_cam_mean" in cond_proc and cond_proc["speed_2d_cam_mean"] is not None:
+        spd_cam_m = cond_proc["speed_2d_cam_mean"]
+        if np.any(np.isfinite(spd_cam_m)) and np.nanmax(spd_cam_m) > 1.0:
+            ax4.plot(time, spd_cam_m, color="purple", lw=1.8, linestyle=":", label="2D Cam 1 Speed")
+
+    ax4.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax4.axvspan(-100, 50, color="gray", alpha=0.10, label="Lift Phase")
+
+    speed_diff_pct = ((v_pk_tan - v_pk_pln) / max(v_pk_pln, 1e-3)) * 100.0 if v_pk_pln > 0 else 0.0
+    dt_pk = t_pk_tan - t_pk_pln
+    stat_lines = [
+        f"Kinematic Summary (n={n_valid}):",
+        f"- Peak 3D Tangential: {v_pk_tan:.1f} cm/s @ {t_pk_tan:.0f} ms",
+        f"- Peak 2D Planar: {v_pk_pln:.1f} cm/s @ {t_pk_pln:.0f} ms",
+        f"- 3D vs 2D Difference: +{speed_diff_pct:.1f}%",
+        f"- Peak Timing Shift: Delta t = {dt_pk:+.0f} ms",
+    ]
+    ax4.text(
+        0.03, 0.95, "\n".join(stat_lines),
+        transform=ax4.transAxes,
+        fontsize=8.5,
+        verticalalignment="top",
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="white", edgecolor="lightgray", alpha=0.9),
+    )
+
+    ax4.set_xlim(t_start, t_end)
+    ax4.set_ylim(bottom=0)
+    ax4.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax4.set_ylabel("Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax4.set_title("4. Direct Comparison: Mean +/- SEM (3D Tangential vs. 2D Planar)", fontsize=11, fontweight="bold")
+    ax4.legend(loc="upper right", frameon=False, fontsize=8.5)
+    ax4.spines["top"].set_visible(False)
+    ax4.spines["right"].set_visible(False)
+
+    lbl = format_condition_label(cond_num, cond_proc, pulse_width_ms=PULSE_WIDTH_MS)
+    fig.suptitle(
+        f"{lbl} - Target {target} Speed Comparison (n={n_valid} reaches)\n"
+        "[3D Tangential vs. 2D Planar Speed | Evaluates kinematic speed profiles]",
+        fontsize=12,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.96])
+
+    if save_path:
+        save_path = Path(save_path)
+        png_path = save_path.with_suffix(".png")
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(png_path, format="png", dpi=FIG_DPI, bbox_inches="tight")
+        _log(f"Saved condition speed comparison figure (PNG only): {png_path.name}")
+        plt.close(fig)
+
+    return fig
+
+
+def plot_speed_comparison_3d_vs_2d(
+    condition_rows: List[Dict[str, Any]],
+    target: str,
+    cfg: Dict[str, Any],
+    control_br_indices: Optional[List[int]] = None,
+    save_path: Optional[Path] = None,
+) -> Optional[plt.Figure]:
+    """
+    Generate a 4-panel comprehensive comparison figure across all reaching conditions:
+      - Panel 1 (Top-Left): 3D Tangential Speed (s_3D = sqrt(vx^2 + vy^2 + vz^2), cm/s) across conditions (Mean +/- SEM).
+      - Panel 2 (Top-Right): 2D Planar Speed (s_2D = sqrt(vx^2 + vy^2), cm/s) across conditions (Mean +/- SEM).
+      - Panel 3 (Bottom-Left): Direct Comparison: Mean +/- STD (3D Tangential vs 2D Planar Speed).
+      - Panel 4 (Bottom-Right): Direct Comparison: Mean +/- SEM (3D Tangential vs 2D Planar Speed).
+    Note: Saves strictly as PNG without generating SVG files.
+    """
+    if not condition_rows:
+        return None
+
+    keys = [r["cond_num"] for r in condition_rows]
+    base_labels = {
+        r["cond_num"]: format_condition_label(
+            r["cond_num"], r, control_br_indices, include_target=False
+        )
+        for r in condition_rows
+    }
+    colors, linestyles = assign_condition_colors_and_styles(
+        keys, base_labels, control_br_indices, {r["cond_num"]: r for r in condition_rows}
+    )
+
+    t_start = PLOT_WINDOW_MS[0] if (PLOT_WINDOW_MS and PLOT_WINDOW_MS[0] is not None) else -300.0
+    t_end = PLOT_WINDOW_MS[1] if (PLOT_WINDOW_MS and PLOT_WINDOW_MS[1] is not None) else 400.0
+
+    fig, axes = plt.subplots(nrows=2, ncols=2, figsize=(16, 11))
+    ax_tan = axes[0, 0]
+    ax_pln = axes[0, 1]
+    ax_std = axes[1, 0]
+    ax_sem = axes[1, 1]
+
+    # -------------------------------------------------------------------------
+    # Panel 1: 3D Tangential Speed Across Conditions
+    # Panel 2: 2D Planar Speed Across Conditions
+    # -------------------------------------------------------------------------
+    for r in condition_rows:
+        c_num = r["cond_num"]
+        time_arr = r["time"]
+        mask = (time_arr >= t_start) & (time_arr <= t_end)
+        if not np.any(mask):
+            continue
+        t_sub = time_arr[mask]
+        n_tr = r["x"].shape[0] if "x" in r else 0
+
+        # Panel 1: 3D Tangential
+        if "speed_tangential" in r and r["speed_tangential"].size > 0:
+            tan_sub = r["speed_tangential"][:, mask]
+            m_tan = np.nanmean(tan_sub, axis=0)
+            s_tan = np.nanstd(tan_sub, axis=0, ddof=1) / np.sqrt(max(1, len(tan_sub)))
+            ax_tan.plot(t_sub, m_tan, color=colors[c_num], linestyle=linestyles[c_num], lw=2.2, label=f"{base_labels[c_num]} (n={n_tr})")
+            ax_tan.fill_between(t_sub, np.maximum(0, m_tan - s_tan), m_tan + s_tan, color=colors[c_num], alpha=0.18, lw=0)
+            pk_idx = int(np.nanargmax(m_tan)) if np.any(np.isfinite(m_tan)) else 0
+            ax_tan.scatter([t_sub[pk_idx]], [m_tan[pk_idx]], color=colors[c_num], s=35, zorder=4)
+
+        # Panel 2: 2D Planar
+        if "speed_planar" in r and r["speed_planar"].size > 0:
+            pln_sub = r["speed_planar"][:, mask]
+            m_pln = np.nanmean(pln_sub, axis=0)
+            s_pln = np.nanstd(pln_sub, axis=0, ddof=1) / np.sqrt(max(1, len(pln_sub)))
+            ax_pln.plot(t_sub, m_pln, color=colors[c_num], linestyle=linestyles[c_num], lw=2.2, label=base_labels[c_num])
+            ax_pln.fill_between(t_sub, np.maximum(0, m_pln - s_pln), m_pln + s_pln, color=colors[c_num], alpha=0.18, lw=0)
+            pk_pln_idx = int(np.nanargmax(m_pln)) if np.any(np.isfinite(m_pln)) else 0
+            ax_pln.scatter([t_sub[pk_pln_idx]], [m_pln[pk_pln_idx]], color=colors[c_num], s=35, marker="^", zorder=4)
+
+    for ax, title, ylabel in [
+        (ax_tan, "1. 3D Tangential Speed across Conditions (s_3D = sqrt(vx^2 + vy^2 + vz^2))", "Speed (cm/s)"),
+        (ax_pln, "2. 2D Planar Speed across Conditions (s_2D = sqrt(vx^2 + vy^2))", "Speed (cm/s)"),
+    ]:
+        ax.axvline(0, color="black", linestyle="--", lw=1.0)
+        ax.axvspan(-100, 50, color="gray", alpha=0.08)
+        ax.set_xlim(t_start, t_end)
+        ax.set_ylim(bottom=0)
+        ax.set_ylabel(ylabel, fontsize=10, fontweight="bold")
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.legend(loc="upper left", frameon=False, fontsize=8)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+
+    # -------------------------------------------------------------------------
+    # Panel 3: Direct Comparison: Mean +/- STD (3D Tangential vs. 2D Planar)
+    # Panel 4: Direct Comparison: Mean +/- SEM (3D Tangential vs. 2D Planar)
+    # -------------------------------------------------------------------------
+    ctrl_rows = [r for r in condition_rows if r.get("is_control")]
+    bench_row = ctrl_rows[0] if ctrl_rows else condition_rows[0]
+    b_t = bench_row["time"]
+    b_mask = (b_t >= t_start) & (b_t <= t_end)
+    b_tsub = b_t[b_mask]
+
+    n_bench = bench_row["x"].shape[0] if "x" in bench_row else 1
+    b_tan_sub = bench_row["speed_tangential"][:, b_mask] if "speed_tangential" in bench_row else np.zeros((1, np.sum(b_mask)))
+    b_pln_sub = bench_row["speed_planar"][:, b_mask] if "speed_planar" in bench_row else np.zeros((1, np.sum(b_mask)))
+
+    b_tan_m = np.nanmean(b_tan_sub, axis=0)
+    b_tan_std = np.nanstd(b_tan_sub, axis=0, ddof=1) if n_bench > 1 else np.zeros_like(b_tan_m)
+    b_tan_sem = b_tan_std / np.sqrt(max(1, n_bench))
+
+    b_pln_m = np.nanmean(b_pln_sub, axis=0)
+    b_pln_std = np.nanstd(b_pln_sub, axis=0, ddof=1) if n_bench > 1 else np.zeros_like(b_pln_m)
+    b_pln_sem = b_pln_std / np.sqrt(max(1, n_bench))
+
+    pk_tan = int(np.nanargmax(b_tan_m)) if np.any(np.isfinite(b_tan_m)) else 0
+    pk_pln = int(np.nanargmax(b_pln_m)) if np.any(np.isfinite(b_pln_m)) else 0
+
+    t_pk_tan, v_pk_tan = b_tsub[pk_tan], b_tan_m[pk_tan]
+    t_pk_pln, v_pk_pln = b_tsub[pk_pln], b_pln_m[pk_pln]
+
+    # Panel 3: Mean +/- STD Comparison
+    ax_std.plot(b_tsub, b_tan_m, color="#1f77b4", lw=2.6, label="3D Tangential (Mean +/- 1 STD)")
+    ax_std.fill_between(b_tsub, np.maximum(0, b_tan_m - b_tan_std), b_tan_m + b_tan_std, color="#1f77b4", alpha=0.18, lw=0)
+
+    ax_std.plot(b_tsub, b_pln_m, color="#2ca02c", lw=2.2, linestyle="-.", label="2D Planar XY (Mean +/- 1 STD)")
+    ax_std.fill_between(b_tsub, np.maximum(0, b_pln_m - b_pln_std), b_pln_m + b_pln_std, color="#2ca02c", alpha=0.18, lw=0)
+
+    ax_std.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax_std.axvspan(-100, 50, color="gray", alpha=0.10, label="Lift Phase (Z elevation)")
+    ax_std.set_xlim(t_start, t_end)
+    ax_std.set_ylim(bottom=0)
+    ax_std.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax_std.set_ylabel("Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax_std.set_title(f"3. Direct Comparison: Mean +/- STD ({bench_row.get('cond_str', 'Control')})", fontsize=11, fontweight="bold")
+    ax_std.legend(loc="upper right", frameon=False, fontsize=8.5)
+    ax_std.spines["top"].set_visible(False)
+    ax_std.spines["right"].set_visible(False)
+
+    # Panel 4: Mean +/- SEM Comparison with Stats & Peak Markers
+    ax_sem.plot(b_tsub, b_tan_m, color="#1f77b4", lw=2.6, label=f"3D Tangential ({v_pk_tan:.1f} cm/s)")
+    ax_sem.fill_between(b_tsub, np.maximum(0, b_tan_m - b_tan_sem), b_tan_m + b_tan_sem, color="#1f77b4", alpha=0.25, lw=0)
+    ax_sem.scatter([t_pk_tan], [v_pk_tan], color="#1f77b4", s=50, zorder=5)
+    ax_sem.axvline(t_pk_tan, color="#1f77b4", linestyle=":", lw=1.2, alpha=0.7)
+
+    ax_sem.plot(b_tsub, b_pln_m, color="#2ca02c", lw=2.2, linestyle="-.", label=f"2D Planar ({v_pk_pln:.1f} cm/s)")
+    ax_sem.fill_between(b_tsub, np.maximum(0, b_pln_m - b_pln_sem), b_pln_m + b_pln_sem, color="#2ca02c", alpha=0.25, lw=0)
+    ax_sem.scatter([t_pk_pln], [v_pk_pln], color="#2ca02c", s=50, marker="^", zorder=5)
+    ax_sem.axvline(t_pk_pln, color="#2ca02c", linestyle=":", lw=1.2, alpha=0.7)
+
+    if "speed_2d_cam" in bench_row and bench_row["speed_2d_cam"] is not None and bench_row["speed_2d_cam"].size > 0:
+        b_cam_m = np.nanmean(bench_row["speed_2d_cam"][:, b_mask], axis=0)
+        if np.any(np.isfinite(b_cam_m)) and np.nanmax(b_cam_m) > 1.0:
+            pk_cam = int(np.nanargmax(b_cam_m))
+            ax_sem.plot(b_tsub, b_cam_m, color="purple", lw=1.8, linestyle=":", label=f"2D Camera 1 Speed ({b_cam_m[pk_cam]:.1f} cm/s)")
+
+    ax_sem.axvline(0, color="black", linestyle="--", lw=1.0)
+    ax_sem.axvspan(-100, 50, color="gray", alpha=0.10, label="Lift Phase (Z elevation)")
+
+    speed_diff_pct = ((v_pk_tan - v_pk_pln) / max(v_pk_pln, 1e-3)) * 100.0 if v_pk_pln > 0 else 0.0
+    dt_pk = t_pk_tan - t_pk_pln
+    stat_lines = [
+        f"Benchmark Control ({bench_row.get('cond_str', 'Control')}):",
+        f"- Peak 3D Tangential: {v_pk_tan:.1f} cm/s @ {t_pk_tan:.0f} ms",
+        f"- Peak 2D Planar: {v_pk_pln:.1f} cm/s @ {t_pk_pln:.0f} ms",
+        f"- 3D vs 2D Difference: +{speed_diff_pct:.1f}%",
+        f"- Peak Timing Shift: Delta t = {dt_pk:+.0f} ms",
+    ]
+    ax_sem.text(
+        0.03, 0.95, "\n".join(stat_lines),
+        transform=ax_sem.transAxes,
+        fontsize=8.5,
+        verticalalignment="top",
+        bbox=dict(boxstyle="round,pad=0.5", facecolor="white", edgecolor="lightgray", alpha=0.9),
+    )
+
+    ax_sem.set_title(f"4. Direct Comparison: Mean +/- SEM ({bench_row.get('cond_str', 'Control')})", fontsize=11, fontweight="bold")
+    ax_sem.set_xlabel(f"Time from Stim / IR (ms)  [{t_start:.0f} to {t_end:.0f} ms]", fontsize=9)
+    ax_sem.set_ylabel("Speed (cm/s)", fontsize=10, fontweight="bold")
+    ax_sem.legend(loc="upper right", frameon=False, fontsize=8.5)
+    ax_sem.set_xlim(t_start, t_end)
+    ax_sem.set_ylim(bottom=0)
+    ax_sem.spines["top"].set_visible(False)
+    ax_sem.spines["right"].set_visible(False)
+
+    fig.suptitle(
+        f"3D Tangential Speed vs. 2D Planar Speed Comparison | Target {target}\n"
+        f"[Middle Finger | {t_start:.0f} to {t_end:.0f} ms | Evaluates replacing 2D Camera Speed in Neural Analyses]",
+        fontsize=13,
+        fontweight="bold",
+        y=0.98,
+    )
+    fig.tight_layout(rect=[0, 0, 1, 0.95])
+
+    if save_path:
+        save_path = Path(save_path)
+        png_path = save_path.with_suffix(".png")
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(png_path, format="png", dpi=FIG_DPI, bbox_inches="tight")
+        _log(f"Saved Speed Comparison figure (PNG only): {png_path.name}")
+        plt.close(fig)
+
+    return fig
+
+
 def plot_condition_summary_3d(
     cond_result: Dict[str, Any],
     cond_num: int,
@@ -2587,6 +3268,20 @@ def plot_combined_targets_comparisons(
                 save_path=out_html,
             )
 
+    # E. Unified Speed Comparison for Both Targets (3D Tangential vs 2D Planar Speed, PNG only)
+    fig_spd = plot_speed_comparison_3d_vs_2d(
+        combined_rows,
+        target=target_label,
+        cfg=cfg,
+        control_br_indices=control_br_indices,
+    )
+    if fig_spd is not None and SAVE_FIGS:
+        for tag in ["TargetBoth", "TargetAll"]:
+            out_spd = comp_dir / f"speed_comparison_3D_vs_2D_{tag}_conditions_{cond_tag}.png"
+            fig_spd.savefig(out_spd, format="png", dpi=FIG_DPI, bbox_inches="tight")
+        _log(f"Saved multi-target speed comparison figure (PNG only): speed_comparison_3D_vs_2D_TargetBoth_conditions_{cond_tag}.png")
+        plt.close(fig_spd)
+
 
 # =============================================================================
 # Batch Analysis Runner
@@ -2685,6 +3380,8 @@ def run_3d_kinematics_analysis(
 
     all_condition_results: Dict[str, Any] = {}
     trajectory_rows_for_overlay: List[Dict[str, Any]] = []
+    condition_trial_records: List[Dict[str, Any]] = []
+    condition_summary_records: List[Dict[str, Any]] = []
 
     # Cache for loaded 3D DLC CSVs to avoid redundant disk I/O
     dlc_df_cache: Dict[Path, Tuple[pd.DataFrame, List[str]]] = {}
@@ -2900,6 +3597,40 @@ def run_3d_kinematics_analysis(
             "target": target,
         }
 
+        # Extract 2D camera velocity if present in PeriStim (matching plot_inta_reaching.py)
+        spd_2d_cam_all = None
+        cam_vel = peri.get("beh_cam1_vel_segs")
+        raw_names = peri.get("beh_cam1_names")
+        if cam_vel is None or (isinstance(cam_vel, np.ndarray) and cam_vel.size == 0):
+            cam_vel = peri.get("beh_cam0_vel_segs")
+            raw_names = peri.get("beh_cam0_names")
+        t_beh_2d = peri.get("beh_rel_t")
+
+        if cam_vel is not None and t_beh_2d is not None and raw_names is not None:
+            try:
+                names_list = [str(x) for x in np.asarray(raw_names).ravel()]
+                idx_x, idx_y = find_keypoint_indices(names_list, keypoint)
+                if idx_x is not None and idx_y is not None and cam_vel.ndim == 3:
+                    vx_cam = cam_vel[:, idx_x, :]
+                    vy_cam = cam_vel[:, idx_y, :]
+                    spd_cam_raw = np.sqrt(vx_cam**2 + vy_cam**2)
+                    if 't_mask' in locals() and t_mask is not None and len(spd_cam_raw) == len(t_mask):
+                        spd_cam_raw = spd_cam_raw[t_mask]
+                    if len(spd_cam_raw) == len(event_ms):
+                        spd_2d_cam_all = np.full((len(event_ms), len(rel_t)), np.nan, dtype=float)
+                        for tr_i in range(len(event_ms)):
+                            fin = np.isfinite(spd_cam_raw[tr_i])
+                            if np.sum(fin) >= 2:
+                                spd_2d_cam_all[tr_i] = np.interp(
+                                    rel_t,
+                                    t_beh_2d[fin],
+                                    spd_cam_raw[tr_i, fin],
+                                    left=np.nan,
+                                    right=np.nan,
+                                )
+            except Exception as e:
+                _log(f"Warning: Failed extracting 2D camera speed for BR {br_idx}: {e}")
+
         # 5. Process condition kinematics
         cond_proc = process_condition_3d(
             x_all=x_all,
@@ -2910,6 +3641,7 @@ def run_3d_kinematics_analysis(
             metadata=metadata,
             only_post_zero=only_post_zero,
             plot_window=plot_window,
+            spd_2d_cam_all=spd_2d_cam_all,
         )
         cond_key = f"Cond_{br_idx}_Target{target}"
         all_condition_results[cond_key] = cond_proc
@@ -2925,10 +3657,15 @@ def run_3d_kinematics_analysis(
                     "x": cond_proc["x_smooth_all"][clean_mask],
                     "y": cond_proc["y_smooth_all"][clean_mask],
                     "z": cond_proc["z_smooth_all"][clean_mask],
+                    "speed_tangential": cond_proc["speed_tangential_all"][clean_mask],
+                    "speed_planar": cond_proc["speed_planar_all"][clean_mask],
+                    "speed_2d_cam": (cond_proc["speed_2d_cam_all"][clean_mask]) if cond_proc.get("speed_2d_cam_all") is not None else None,
                     "time_full": cond_proc["full_time"],
                     "x_full": cond_proc["x_smooth_all_full"][clean_mask],
                     "y_full": cond_proc["y_smooth_all_full"][clean_mask],
                     "z_full": cond_proc["z_smooth_all_full"][clean_mask],
+                    "speed_tangential_full": cond_proc["speed_tangential_all_full"][clean_mask],
+                    "speed_planar_full": cond_proc["speed_planar_all_full"][clean_mask],
                     "dist_mean": cond_proc["dist_mean"],
                     "dist_std": cond_proc["dist_std"],
                     "dist_sem": cond_proc["dist_sem"],
@@ -2941,10 +3678,39 @@ def run_3d_kinematics_analysis(
                 }
             )
 
-        # Plot individual condition summary & trial inspection grids
+            # Compute 3D kinematic milestones and physical reach endpoints for this condition
+            raw_indices_clean = (
+                raw_trial_indices[clean_mask]
+                if (raw_trial_indices is not None and len(raw_trial_indices) == len(clean_mask))
+                else None
+            )
+            meta_rec = {
+                "session": session,
+                "target": target,
+                "br_idx": br_idx,
+                "cond_str": cond_str,
+                "is_control": is_control,
+                "pulse_count": pulse_count,
+                "stim_freq_hz": stim_freq_hz,
+                "stim_dur_nominal_ms": stim_dur_nominal_ms,
+            }
+            trial_recs, summary_rec = compute_reach_milestones_and_endpoints_3d(
+                y_traces=cond_proc["y_smooth_all_full"][clean_mask],
+                spd_traces=cond_proc["speed_tangential_all_full"][clean_mask],
+                t_axis=cond_proc["full_time"],
+                metadata=meta_rec,
+                raw_trial_indices=raw_indices_clean,
+            )
+            condition_trial_records.extend(trial_recs)
+            condition_summary_records.append(summary_rec)
+
+        # Plot individual condition summary, speed comparison & trial inspection grids
         if PLOT_EACH_CONDITION and SAVE_FIGS:
             fig_cond_path = per_cond_dir / f"condition_{br_idx:03d}_Target{target}_3D_summary.{FIG_FORMAT}"
             plot_condition_summary_3d(cond_proc, br_idx, target, save_path=fig_cond_path)
+
+            fig_spd_cond_path = per_cond_dir / f"condition_{br_idx:03d}_Target{target}_speed_comparison.png"
+            plot_single_condition_speed_comparison(cond_proc, br_idx, target, save_path=fig_spd_cond_path)
 
             plot_trial_inspection_grid_3d(
                 cond_proc=cond_proc,
@@ -2982,6 +3748,12 @@ def run_3d_kinematics_analysis(
         dist_std_comb = np.mean(dist_stds, axis=0)
         dist_sem_comb = dist_std_comb / np.sqrt(max(1, total_trials))
 
+        spd_tan_comb = np.vstack([r["speed_tangential"][:, :min_t] for r in ctrl_rows if "speed_tangential" in r])
+        spd_pln_comb = np.vstack([r["speed_planar"][:, :min_t] for r in ctrl_rows if "speed_planar" in r])
+        spd_tan_full_comb = np.vstack([r["speed_tangential_full"][:, :min_t_full] for r in ctrl_rows if "speed_tangential_full" in r])
+        has_2d = all("speed_2d_cam" in r and r["speed_2d_cam"] is not None and r["speed_2d_cam"].size > 0 for r in ctrl_rows)
+        spd_2d_comb = np.vstack([r["speed_2d_cam"][:, :min_t] for r in ctrl_rows]) if has_2d else None
+
         br_list = sorted(list(set(r["cond_num"] for r in ctrl_rows)))
         primary_cnum = br_list[0]
 
@@ -2992,10 +3764,14 @@ def run_3d_kinematics_analysis(
             "x": x_comb,
             "y": y_comb,
             "z": z_comb,
+            "speed_tangential": spd_tan_comb,
+            "speed_planar": spd_pln_comb,
+            "speed_2d_cam": spd_2d_comb,
             "time_full": ctrl_rows[0]["time_full"][:min_t_full],
             "x_full": x_full_comb,
             "y_full": y_full_comb,
             "z_full": z_full_comb,
+            "speed_tangential_full": spd_tan_full_comb,
             "dist_mean": dist_mean_comb,
             "dist_std": dist_std_comb,
             "dist_sem": dist_sem_comb,
@@ -3008,6 +3784,27 @@ def run_3d_kinematics_analysis(
             "combined_br_indices": br_list,
         }
         _log(f"Target {target}: Combined {len(ctrl_rows)} control conditions (BR {br_list}) into 1 unified Control row ({total_trials} total reaches).")
+
+        # Compute combined control milestones summary
+        comb_meta = {
+            "session": session,
+            "target": target,
+            "br_idx": primary_cnum,
+            "cond_str": "Control",
+            "is_control": True,
+            "pulse_count": 0,
+            "stim_freq_hz": 0.0,
+            "stim_dur_nominal_ms": 0.0,
+            "notes": f"Combined Control (BR {', '.join(map(str, br_list))})",
+        }
+        _, comb_summary = compute_reach_milestones_and_endpoints_3d(
+            y_traces=y_full_comb,
+            spd_traces=spd_tan_full_comb,
+            t_axis=ctrl_rows[0]["time_full"][:min_t_full],
+            metadata=comb_meta,
+        )
+        condition_summary_records.append(comb_summary)
+
         trajectory_rows_for_overlay = [comb_row] + stim_rows
 
     trajectory_rows_for_overlay = sorted(trajectory_rows_for_overlay, key=lambda r: (0 if r.get("is_control") else 1, r["cond_num"]))
@@ -3072,6 +3869,30 @@ def run_3d_kinematics_analysis(
             save_path=out_html,
         )
 
+    # E. Speed Comparison: 3D Tangential Speed vs. 2D Planar Speed (PNG only)
+    fig_spd = plot_speed_comparison_3d_vs_2d(
+        trajectory_rows_for_overlay,
+        target=target,
+        cfg=TRAJECTORY_VARIABILITY_CONFIG,
+        control_br_indices=control_br_indices,
+    )
+    if fig_spd is not None and SAVE_FIGS:
+        out_spd = comp_dir / f"speed_comparison_3D_vs_2D_Target{target}_conditions_{cond_tag}.png"
+        fig_spd.savefig(out_spd, format="png", dpi=FIG_DPI, bbox_inches="tight")
+        _log(f"Saved Speed Comparison figure (PNG only): {out_spd.name}")
+        plt.close(fig_spd)
+
+    # 8. Export prerequisite CSV tables for this target
+    if condition_summary_records:
+        df_sum_tgt = pd.DataFrame(condition_summary_records)
+        df_tri_tgt = pd.DataFrame(condition_trial_records)
+        sum_tgt_path = save_dir / f"reach_endpoints_and_landmarks_summary_Target{target}.csv"
+        tri_tgt_path = save_dir / f"reach_kinematics_and_endpoints_per_trial_Target{target}.csv"
+        df_sum_tgt.to_csv(sum_tgt_path, index=False)
+        df_tri_tgt.to_csv(tri_tgt_path, index=False)
+        _log(f"Exported Target {target} reach landmarks summary: {sum_tgt_path.name}")
+        _log(f"Exported Target {target} per-trial reach kinematics: {tri_tgt_path.name}")
+
     _log(f"3D Kinematics Analysis for Target {target} Complete.")
     return {
         "all_condition_results": all_condition_results,
@@ -3079,6 +3900,8 @@ def run_3d_kinematics_analysis(
         "trajectory_rows": trajectory_rows_for_overlay,
         "comp_dir": comp_dir,
         "target": target,
+        "summary_records": condition_summary_records,
+        "trial_records": condition_trial_records,
     }
 
 
@@ -3268,6 +4091,49 @@ def main() -> None:
             cfg=TRAJECTORY_VARIABILITY_CONFIG,
             control_br_indices=control_brs,
         )
+
+    # Aggregate and export prerequisite master milestone CSVs across all targets
+    all_summary_recs = []
+    all_trial_recs = []
+    for tgt, res in results_per_target.items():
+        if "summary_records" in res:
+            all_summary_recs.extend(res["summary_records"])
+        if "trial_records" in res:
+            all_trial_recs.extend(res["trial_records"])
+
+    if all_summary_recs:
+        df_master_summary = pd.DataFrame(all_summary_recs)
+        df_master_trials = pd.DataFrame(all_trial_recs)
+
+        candidate_dest_dirs = [save_dir]
+        if sess_dir and (sess_dir / "results").exists():
+            candidate_dest_dirs.append(sess_dir / "results")
+            candidate_dest_dirs.append(sess_dir / "results" / "tables")
+        if OUT_BASE is not None:
+            candidate_dest_dirs.append(OUT_BASE)
+            candidate_dest_dirs.append(OUT_BASE / "tables")
+        candidate_dest_dirs.append(Path.cwd() / "results")
+        candidate_dest_dirs.append(Path.cwd() / "results" / "tables")
+
+        seen_dirs = set()
+        for d in candidate_dest_dirs:
+            try:
+                d_res = Path(d).resolve()
+            except Exception:
+                d_res = Path(d)
+            if d_res in seen_dirs:
+                continue
+            seen_dirs.add(d_res)
+            try:
+                Path(d).mkdir(parents=True, exist_ok=True)
+                p_sum = Path(d) / "reach_endpoints_and_landmarks_summary.csv"
+                p_tri = Path(d) / "reach_kinematics_and_endpoints_per_trial.csv"
+                df_master_summary.to_csv(p_sum, index=False)
+                df_master_trials.to_csv(p_tri, index=False)
+                _log(f"[Prerequisite Export] Saved master reach milestones summary to: {p_sum}")
+                _log(f"[Prerequisite Export] Saved master per-trial reach kinematics to: {p_tri}")
+            except Exception as e:
+                _log(f"Warning: Could not save prerequisite CSV to {d}: {e}")
 
 
 if __name__ == "__main__":

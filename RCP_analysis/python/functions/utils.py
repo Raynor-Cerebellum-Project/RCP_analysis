@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any, Optional, List, Tuple
 import pandas as pd, numpy as np
 import json, csv, re
 import spikeinterface as si
@@ -1432,4 +1433,130 @@ def intan_ms_to_br_ms(
     if np.ndim(intan_ms) == 0:
         return float(ms)
     return ms
+
+
+def resolve_process_only(
+    val: Any = None,
+    env_var: str = "RCP_PROCESS_ONLY",
+    params_obj: Any = None,
+) -> list[int] | None:
+    """
+    Resolve process_only list of condition / BR indices from:
+      1. Explicit argument `val`
+      2. Environment variable `RCP_PROCESS_ONLY`
+      3. `params_obj.preprocessing.get("process_only")`
+    Returns a sorted list of unique ints, or None if empty / not set / "all".
+    """
+    candidates = []
+    if val is not None:
+        candidates.append(val)
+
+    import os, json
+    env_val = os.environ.get(env_var)
+    if env_val:
+        candidates.append(env_val)
+
+    if params_obj and hasattr(params_obj, "preprocessing") and isinstance(params_obj.preprocessing, dict):
+        cfg_po = params_obj.preprocessing.get("process_only")
+        if cfg_po:
+            candidates.append(cfg_po)
+
+    for item in candidates:
+        if isinstance(item, (list, tuple, set)):
+            res = []
+            for x in item:
+                try:
+                    res.append(int(x))
+                except (ValueError, TypeError):
+                    pass
+            if len(res) > 0:
+                return sorted(list(set(res)))
+        elif isinstance(item, str):
+            item_str = item.strip()
+            if not item_str or item_str in ("[]", "None", "all"):
+                continue
+            try:
+                parsed = json.loads(item_str)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    return sorted(list(set(int(x) for x in parsed)))
+            except Exception:
+                pass
+            res = [int(x.strip()) for x in item_str.replace(",", " ").split() if x.strip().isdigit()]
+            if len(res) > 0:
+                return sorted(list(set(res)))
+    return None
+
+
+def get_spikesorting_paths(
+    spikesorting_root: Path,
+    process_only: list[int] | None = None,
+) -> tuple[str, Path, Path, Path, Path]:
+    """
+    Returns (tag, concat_ckpt, drift_ckpt, by_session_dir, peri_sorted_dir)
+    - If process_only is None or empty:
+        tag = "all"
+        concat_ckpt = spikesorting_root / "NPRW_concat_blanking"
+        drift_ckpt = spikesorting_root / "NPRW_drift"
+        by_session_dir = spikesorting_root / "by_session"
+        peri_sorted_dir = spikesorting_root / "PeriStim_sorted"
+    - If process_only is set, e.g. [3, 12]:
+        tag = "cond_3_12"
+        concat_ckpt = spikesorting_root / f"NPRW_concat_blanking_{tag}"
+        drift_ckpt = spikesorting_root / f"NPRW_drift_{tag}"
+        by_session_dir = spikesorting_root / f"by_session_{tag}"
+        peri_sorted_dir = spikesorting_root / f"PeriStim_sorted_{tag}"
+    """
+    if process_only and len(process_only) > 0:
+        sorted_conds = sorted(set(process_only))
+        tag = f"cond_{'_'.join(str(c) for c in sorted_conds)}"
+        concat_ckpt = spikesorting_root / f"NPRW_concat_blanking_{tag}"
+        drift_ckpt = spikesorting_root / f"NPRW_drift_{tag}"
+        by_session_dir = spikesorting_root / f"by_session_{tag}"
+        peri_sorted_dir = spikesorting_root / f"PeriStim_sorted_{tag}"
+    else:
+        tag = "all"
+        concat_ckpt = spikesorting_root / "NPRW_concat_blanking"
+        drift_ckpt = spikesorting_root / "NPRW_drift"
+        by_session_dir = spikesorting_root / "by_session"
+        peri_sorted_dir = spikesorting_root / "PeriStim_sorted"
+
+    return tag, concat_ckpt, drift_ckpt, by_session_dir, peri_sorted_dir
+
+
+def get_ua_spikesorting_paths(
+    spikesorting_ua_root: Path,
+    array_name: str,
+    port: str | None = None,
+    process_only: list[int] | None = None,
+) -> tuple[str, str, Path, Path, Path]:
+    """
+    Resolve condition- and array-scoped checkpoint directories for Utah Array spike sorting.
+
+    Returns
+    -------
+    (tag, scope_key, concat_ckpt, by_session_dir, peri_sorted_dir)
+      - tag: 'all' or 'cond_3_12'
+      - scope_key: e.g. 'M1i_portA' (or 'M1i' if port is None)
+      - concat_ckpt: spikesorting_ua_root / f"UA_{scope_key}" (or f"UA_{scope_key}_{tag}")
+      - by_session_dir: spikesorting_ua_root / ("by_session" if tag == "all" else f"by_session_{tag}")
+      - peri_sorted_dir: spikesorting_ua_root / ("PeriStim_sorted_UA" if tag == "all" else f"PeriStim_sorted_UA_{tag}")
+    """
+    arr_clean = str(array_name).strip()
+    port_clean = str(port).strip().upper() if port else ""
+    scope_key = f"{arr_clean}_port{port_clean}" if port_clean in ("A", "B") else arr_clean
+
+    if process_only and len(process_only) > 0:
+        sorted_conds = sorted(set(int(c) for c in process_only))
+        tag = f"cond_{'_'.join(str(c) for c in sorted_conds)}"
+        concat_ckpt = spikesorting_ua_root / f"UA_{scope_key}_{tag}"
+        by_session_dir = spikesorting_ua_root / f"by_session_{tag}"
+        peri_sorted_dir = spikesorting_ua_root / f"PeriStim_sorted_UA_{tag}"
+    else:
+        tag = "all"
+        concat_ckpt = spikesorting_ua_root / f"UA_{scope_key}"
+        by_session_dir = spikesorting_ua_root / "by_session"
+        peri_sorted_dir = spikesorting_ua_root / "PeriStim_sorted_UA"
+
+    return tag, scope_key, concat_ckpt, by_session_dir, peri_sorted_dir
+
 

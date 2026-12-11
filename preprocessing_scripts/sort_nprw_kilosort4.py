@@ -21,11 +21,12 @@ Key Pipeline Steps:
      - Record session_boundaries and sess_names in session_index.pkl.
      - Estimate motion using DREDge preset (spre.compute_motion) and interpolate motion.
      - Save motion-corrected recording (int16).
-  4. Kilosort4 Spike Sorting & Automated Curation:
+  4. Kilosort4 Spike Sorting & SpikeInterface GUI Curation:
      - Run Kilosort4 with internal drift correction disabled (do_correction=False).
-     - Automated curation: remove duplicate spikes, remove excess spikes, remove redundant units.
-     - Compute SortingAnalyzer with quality metrics (SNR, firing rate, refractory period violations).
-     - Export to Phy for manual visualization if desired.
+     - Automated cleanup: remove duplicate spikes, remove excess spikes, remove redundant units.
+     - Compute SortingAnalyzer with waveforms, templates, PCs, template_similarity, and quality metrics.
+     - Manual curation performed natively in SpikeInterface GUI (`sigui <analyzer_pre_slay> --curation`).
+     - Ingest saved `curation_data.json` into `sorting_curated` & `analyzer_manual`.
   5. Save Session Checkpoints:
      - Split continuous spike trains by session boundary and save spike_trains.npz / .mat
        per session under checkpoints/spikesorting/by_session/<sess_name>/NPRW/.
@@ -36,10 +37,12 @@ from __future__ import annotations
 import gc
 import os
 import sys
+import json
+import hashlib
 import shutil
 import pickle
-import argparse
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
 
@@ -53,9 +56,7 @@ import spikeinterface.preprocessing as spre
 import spikeinterface.extractors as se
 import spikeinterface.sorters as ss
 import spikeinterface.curation as scur
-from spikeinterface.curation import compute_merge_unit_groups
 from spikeinterface.sortingcomponents.motion import interpolate_motion
-from spikeinterface.exporters import export_to_phy
 
 # Add analysis repository root to path
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -93,15 +94,61 @@ except Exception as _e:
     SESSION_LOC = None
     REPO_ROOT = _REPO_ROOT
 
+try:
+    from RCP_analysis.python.functions.utils import (
+        resolve_process_only,
+        get_spikesorting_paths,
+        update_status_cell,
+    )
+except Exception:
+    def resolve_process_only(val=None, **kwargs):
+        if val:
+            return sorted(list(set(int(x) for x in val)))
+        import os, json
+        env_val = os.environ.get("RCP_PROCESS_ONLY")
+        if env_val:
+            try:
+                parsed = json.loads(env_val)
+                if isinstance(parsed, list) and len(parsed) > 0:
+                    return sorted(list(set(int(x) for x in parsed)))
+            except Exception:
+                pass
+        return None
+
+    def get_spikesorting_paths(spikesorting_root, process_only=None):
+        if process_only and len(process_only) > 0:
+            tag = f"cond_{'_'.join(str(c) for c in sorted(process_only))}"
+            return (
+                tag,
+                spikesorting_root / f"NPRW_concat_blanking_{tag}",
+                spikesorting_root / f"NPRW_drift_{tag}",
+                spikesorting_root / f"by_session_{tag}",
+                spikesorting_root / f"PeriStim_sorted_{tag}",
+            )
+        return (
+            "all",
+            spikesorting_root / "NPRW_concat_blanking",
+            spikesorting_root / "NPRW_drift",
+            spikesorting_root / "by_session",
+            spikesorting_root / "PeriStim_sorted",
+        )
+
 
 # =============================================================================
 # Execution Mode Toggles & Quality Metric Defaults
 # =============================================================================
 # Set POSTPROCESS_ONLY = True to skip motion correction & Kilosort4 and ONLY run
-# Quality Metric filtering & SLAy auto-merging on the existing analyzer_pre_slay!
-POSTPROCESS_ONLY = True
+# manual curation preparation/ingestion on the existing analyzer_pre_slay.
+OVERWRITE: bool = False
+POSTPROCESS_ONLY: bool = False
+CURATION_MODE: str = "auto"   # "auto", "prepare", or "apply"
+GOOD_ONLY: bool = False       # Keep only units marked 'good' (exclude MUA as well as noise)
+LAUNCH_GUI: bool = False      # Launch SpikeInterface GUI automatically when curation is pending
 
-# Quality metric filtering thresholds (used in postprocessing & CLI defaults)
+# Quality metric filtering toggle & thresholds (used in postprocessing & CLI defaults)
+# Set APPLY_QM_FILTER = False to disable automated threshold pruning and retain ALL candidate
+# units in SpikeInterface GUI for 100% manual curation. Metrics remain visible in UnitListView.
+APPLY_QM_FILTER: bool = False
 MIN_FIRING_RATE: float = 0.1       # Minimum firing rate (Hz)
 MIN_SNR: float = 2.5               # Minimum SNR (signal-to-noise ratio)
 MAX_RP_CONTAMINATION: float = 0.3  # Maximum refractory period contamination (0.3 = 30%)
@@ -228,205 +275,459 @@ def count_valid_trials_for_condition(
     return trial_count
 
 
-def export_for_manual_curation(
+def _find_sigui_curation_file(
+    concat_ckpt: Path,
+    curation_file: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate SpikeInterface GUI curation_data.json (or exported curation JSON) in concat_ckpt."""
+    if curation_file is not None:
+        cf = Path(curation_file)
+        if cf.exists():
+            return cf
+        raise FileNotFoundError(f"Specified curation file not found: {cf}")
+
+    candidates = [
+        concat_ckpt / "analyzer_pre_slay" / "spikeinterface_gui" / "curation_data.json",
+        concat_ckpt / "analyzer_qm_filtered" / "spikeinterface_gui" / "curation_data.json",
+        concat_ckpt / "curation_data.json",
+        concat_ckpt / "curation.json",
+        concat_ckpt / "analyzer_pre_slay" / "curation_data.json",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def _has_real_sigui_curation(curation_file: Optional[Path]) -> bool:
+    """Return True if curation_data.json contains actual merges, removals, splits, or manual labels."""
+    if curation_file is None or not curation_file.exists():
+        return False
+    try:
+        data = json.loads(curation_file.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+
+    if data.get("merges") or data.get("removed") or data.get("splits"):
+        return True
+    for entry in data.get("manual_labels", []):
+        labels_dict = entry.get("labels") or {}
+        if any(bool(v) for v in labels_dict.values()):
+            return True
+    return False
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_SIGUI_LAYOUT_FILE = _REPO_ROOT / "scripts" / "nikita_scripts" / "spike_sorting" / "sigui_layout.json"
+
+
+def _sigui_cmd(analyzer_folder: Path, curation: bool = True) -> str:
+    """Format sigui launch command, including repo custom layout if present."""
+    cmd = f'sigui "{analyzer_folder}"'
+    if curation:
+        cmd += " --curation"
+    if _SIGUI_LAYOUT_FILE.exists():
+        cmd += f' --layout-file "{_SIGUI_LAYOUT_FILE}"'
+    return cmd
+
+
+def _ensure_sigui_extensions(analyzer: si.SortingAnalyzer) -> None:
+    """Ensure SortingAnalyzer has full SpikeInterface GUI extensions (correlograms, amplitudes, PCA, QM)."""
+    n_jobs = PARAMS.parallel_jobs if PARAMS and hasattr(PARAMS, "parallel_jobs") else 7
+    chunk = PARAMS.chunk if PARAMS and hasattr(PARAMS, "chunk") else "10s"
+    si.set_global_job_kwargs(n_jobs=n_jobs, chunk_duration=chunk, progress_bar=True)
+
+    has_rec = analyzer.has_recording()
+    desired = [
+        "random_spikes",
+        "waveforms",
+        "templates",
+        "noise_levels",
+        "spike_amplitudes",
+        "principal_components",
+        "unit_locations",
+        "template_similarity",
+        "correlograms",
+        "isi_histograms",
+        "quality_metrics",
+    ]
+    rec_required = {"random_spikes", "waveforms", "noise_levels", "spike_amplitudes", "principal_components"}
+
+    def _ext_has_data(ext_name: str) -> bool:
+        if not analyzer.has_extension(ext_name):
+            return False
+        try:
+            ext_obj = analyzer.get_extension(ext_name)
+            if ext_obj is None:
+                return False
+            if getattr(ext_obj, "run_info", None) is None:
+                return False
+            data_dict = getattr(ext_obj, "data", None)
+            return bool(data_dict and len(data_dict) > 0)
+        except Exception:
+            return False
+
+    missing = []
+    for ext in desired:
+        if _ext_has_data(ext):
+            continue
+        if analyzer.has_extension(ext):
+            # Clean up incomplete/stub extension directory so SpikeInterface can recompute it cleanly
+            try:
+                analyzer.delete_extension(ext)
+            except Exception:
+                ext_dir = Path(analyzer.folder) / "extensions" / ext if getattr(analyzer, "folder", None) else None
+                if ext_dir is not None and ext_dir.exists():
+                    shutil.rmtree(ext_dir, ignore_errors=True)
+        if (ext in rec_required) and not has_rec:
+            continue
+        missing.append(ext)
+
+    if missing:
+        _log(f"Computing missing SpikeInterface GUI extensions on analyzer: {missing}...")
+        ext_params = {}
+        if "principal_components" in missing:
+            ext_params["principal_components"] = {"n_components": 3, "mode": "by_channel_local"}
+        if "quality_metrics" in missing:
+            ext_params["quality_metrics"] = {
+                "metric_names": ["snr", "firing_rate", "rp_violation"],
+                "metric_params": {"rp_violation": {"refractory_period_ms": 0.5}},
+            }
+        analyzer.compute(missing, extension_params=ext_params)
+
+
+def prepare_for_manual_curation(
     concat_ckpt: Path,
     min_firing_rate: float = MIN_FIRING_RATE,
     min_snr: float = MIN_SNR,
     max_rp_contamination: float = MAX_RP_CONTAMINATION,
-    phy_output_folder: Optional[Path] = None,
+    apply_qm_filter: bool = APPLY_QM_FILTER,
+    reset_applied: bool = False,
+    launch_gui: bool = False,
 ) -> Path:
     """
-    Step 1 of Manual Curation:
+    Step 1 of Manual Curation (SpikeInterface GUI workflow):
       1. Load analyzer_pre_slay from concat_ckpt.
-      2. Filter units with Quality Metrics (FR > min_firing_rate, SNR > min_snr, RP < max_rp_contamination).
-      3. Save analyzer_qm_filtered.
-      4. Export to phy_for_curation (or custom phy_output_folder).
-      5. Print instructions for opening Phy GUI.
+      2. If apply_qm_filter is True: filter units with Quality Metrics and save analyzer_qm_filtered.
+         If False (default): retain all candidate units in analyzer_pre_slay for 100% manual curation.
+      3. Ensure SpikeInterface GUI extensions (principal_components, template_similarity, quality_metrics) exist.
+      4. Print instructions (or optionally launch) `sigui "<analyzer_folder>" --curation`.
     """
     _log("=" * 70)
-    _log("Step 1: Preparing Dataset for Manual Curation in Phy (Quality Metric Filtering)")
+    if apply_qm_filter:
+        _log("Step 1: Preparing Dataset for SpikeInterface GUI Curation (Quality Metric Filtering)")
+    else:
+        _log("Step 1: Preparing Full Dataset for SpikeInterface GUI Curation (All Candidate Units)")
     _log("=" * 70)
 
     analyzer_folder = concat_ckpt / "analyzer_pre_slay"
     if not analyzer_folder.exists():
         if (concat_ckpt / "analyzer_qm_filtered").exists():
             analyzer_folder = concat_ckpt / "analyzer_qm_filtered"
+        elif (concat_ckpt / "sorting_pre_curation").exists():
+            analyzer_folder = concat_ckpt / "sorting_pre_curation"
         elif (concat_ckpt / "sorting_curated").exists():
             analyzer_folder = concat_ckpt / "sorting_curated"
         else:
-            raise FileNotFoundError(f"Cannot find analyzer_pre_slay or sorting_curated at: {concat_ckpt}")
+            raise FileNotFoundError(f"Cannot find analyzer_pre_slay at: {concat_ckpt}")
 
     _log(f"Loading SortingAnalyzer from: {analyzer_folder}...")
     analyzer_precuration = si.load_sorting_analyzer(analyzer_folder)
 
-    # Quality Metric Filtering
-    _log(f"Applying QM filter (FR > {min_firing_rate} Hz, SNR > {min_snr}, RP contamination < {max_rp_contamination})...")
-    qm_sess = analyzer_precuration.get_extension("quality_metrics").get_data()
+    if apply_qm_filter:
+        _log(f"Applying QM filter (FR > {min_firing_rate} Hz, SNR > {min_snr}, RP contamination < {max_rp_contamination})...")
+        if not analyzer_precuration.has_extension("quality_metrics"):
+            _ensure_sigui_extensions(analyzer_precuration)
+        qm_sess = analyzer_precuration.get_extension("quality_metrics").get_data()
 
-    rp_col = None
-    for cand in ["rp_contamination", "rp_violation", "rp_violations"]:
-        if cand in qm_sess.columns:
-            rp_col = cand
-            break
-    if rp_col is None:
-        _log(f"Warning: No RP violation column found in QM dataframe ({list(qm_sess.columns)}). Skipping RP filter.")
-        rp_mask = np.ones(len(qm_sess), dtype=bool)
+        rp_col = None
+        for cand in ["rp_contamination", "rp_violation", "rp_violations"]:
+            if cand in qm_sess.columns:
+                rp_col = cand
+                break
+        if rp_col is None:
+            _log(f"Warning: No RP violation column found in QM dataframe ({list(qm_sess.columns)}). Skipping RP filter.")
+            rp_mask = np.ones(len(qm_sess), dtype=bool)
+        else:
+            _log(f"Using '{rp_col}' for refractory period violation filtering.")
+            rp_mask = qm_sess[rp_col] < max_rp_contamination
+
+        fr_mask = qm_sess["firing_rate"] > min_firing_rate if "firing_rate" in qm_sess.columns else np.ones(len(qm_sess), dtype=bool)
+        snr_mask = qm_sess["snr"] > min_snr if "snr" in qm_sess.columns else np.ones(len(qm_sess), dtype=bool)
+
+        passing_mask = fr_mask & snr_mask & rp_mask
+        passing = qm_sess[passing_mask].index.tolist()
+        _log(f"QM Filtering complete: {len(passing)} / {len(qm_sess)} candidate units passed preliminary quality metrics.")
+
+        analyzer_target = analyzer_precuration.select_units(passing)
+        qm_folder = concat_ckpt / "analyzer_qm_filtered"
+        if qm_folder.exists():
+            shutil.rmtree(qm_folder, ignore_errors=True)
+        analyzer_target = analyzer_target.save_as(folder=qm_folder, format="binary_folder")
+        target_folder = qm_folder
     else:
-        _log(f"Using '{rp_col}' for refractory period violation filtering.")
-        rp_mask = qm_sess[rp_col] < max_rp_contamination
+        _log("Quality Metric filtering disabled (APPLY_QM_FILTER=False).")
+        _log(f"Retaining all {len(analyzer_precuration.unit_ids)} candidate units in {analyzer_folder}.")
+        analyzer_target = analyzer_precuration
+        target_folder = analyzer_folder
 
-    fr_mask = qm_sess["firing_rate"] > min_firing_rate if "firing_rate" in qm_sess.columns else np.ones(len(qm_sess), dtype=bool)
-    snr_mask = qm_sess["snr"] > min_snr if "snr" in qm_sess.columns else np.ones(len(qm_sess), dtype=bool)
+    _ensure_sigui_extensions(analyzer_target)
 
-    passing_mask = fr_mask & snr_mask & rp_mask
-    passing = qm_sess[passing_mask].index.tolist()
-    _log(f"QM Filtering complete: {len(passing)} / {len(qm_sess)} candidate units passed preliminary quality metrics.")
+    if reset_applied:
+        for stale in [
+            concat_ckpt / "sorting_curated",
+            concat_ckpt / "analyzer_manual",
+            concat_ckpt / ".curation_applied.json",
+        ]:
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+            elif stale.exists():
+                stale.unlink()
 
-    analyzer_filtered = analyzer_precuration.select_units(passing)
-    qm_folder = concat_ckpt / "analyzer_qm_filtered"
-    if qm_folder.exists():
-        shutil.rmtree(qm_folder, ignore_errors=True)
-    analyzer_filtered = analyzer_filtered.save_as(folder=qm_folder, format="binary_folder")
+    _log("=" * 70)
+    _log("SPIKEINTERFACE GUI CURATION READY!")
+    _log(f"Analyzer folder: {target_folder} ({len(analyzer_target.unit_ids)} units)")
+    _log("To launch SpikeInterface GUI (sigui) for manual curation, run in your terminal:")
+    _log(f"  {_sigui_cmd(target_folder, curation=True)}")
+    _log("In SpikeInterface GUI:")
+    _log("  - Use 'spikeamplitude' & 'ndscatter' (PCA) + 'correlogram' to split/inspect units.")
+    _log("  - Use 'merge' tab ('Calculate merges') or 'similarity' view to merge split units.")
+    _log("  - Label units: 'G' (good), 'M' (MUA), 'N' (noise), or delete junk ('Ctrl+D').")
+    _log("  - Click 'Save in analyzer' (or 'Export JSON') in the Curation panel when finished.")
+    _log("After saving in SpikeInterface GUI, re-run VELES.")
+    _log("=" * 70)
 
-    if phy_output_folder is None:
-        phy_output_folder = concat_ckpt / "phy_for_curation"
+    if launch_gui:
+        _log("Launching SpikeInterface GUI (sigui)...")
+        try:
+            cmd_list = ["sigui", str(target_folder), "--curation"]
+            if _SIGUI_LAYOUT_FILE.exists():
+                cmd_list.extend(["--layout-file", str(_SIGUI_LAYOUT_FILE)])
+            subprocess.run(cmd_list, check=False)
+        except Exception as e:
+            _log(f"Could not launch sigui automatically: {e}")
 
-    _log(f"Exporting QM-filtered sorting to Phy -> {phy_output_folder}...")
-    export_to_phy(
-        analyzer_filtered,
-        output_folder=phy_output_folder,
-        compute_pc_features=False,
-        copy_binary=False,
-        remove_if_exists=True,
+    return target_folder
+
+
+def export_for_manual_curation(
+    concat_ckpt: Path,
+    min_firing_rate: float = MIN_FIRING_RATE,
+    min_snr: float = MIN_SNR,
+    max_rp_contamination: float = MAX_RP_CONTAMINATION,
+    phy_output_folder: Optional[Path] = None,
+    apply_qm_filter: bool = APPLY_QM_FILTER,
+    launch_gui: bool = False,
+) -> Path:
+    """Backward-compatible wrapper pointing to prepare_for_manual_curation (SpikeInterface GUI)."""
+    return prepare_for_manual_curation(
+        concat_ckpt=concat_ckpt,
+        min_firing_rate=min_firing_rate,
+        min_snr=min_snr,
+        max_rp_contamination=max_rp_contamination,
+        apply_qm_filter=apply_qm_filter,
+        reset_applied=True,
+        launch_gui=launch_gui,
     )
-
-    _log("=" * 70)
-    _log("PHY MANUAL CURATION READY!")
-    _log(f"Phy folder: {phy_output_folder}")
-    _log("To launch the Phy GUI for manual curation, run in your terminal:")
-    _log(f'  phy template-gui "{phy_output_folder / "params.py"}"')
-    _log("In Phy GUI:")
-    _log("  - Review waveforms, templates, and autocorrelograms (ACG).")
-    _log("  - Merge split units (select multiple units, press 'M').")
-    _log("  - Split contaminated units if needed.")
-    _log("  - Label units as 'good', 'mua', or 'noise' (press 'G', 'M', or 'N').")
-    _log("  - Save your curation: File -> Save or Ctrl+S.")
-    _log("After saving in Phy, run:")
-    _log("  python preprocessing_scripts/sort_nprw_kilosort4.py --apply-curation")
-    _log("=" * 70)
-
-    return phy_output_folder
 
 
 def apply_manual_curation(
     concat_ckpt: Path,
-    phy_folder: Optional[Path] = None,
+    curation_file: Optional[Path] = None,
     spikesorting_root: Optional[Path] = None,
     exclude_noise: bool = True,
     good_only: bool = False,
+    by_session_dir: Optional[Path] = None,
+    cond_tag: str = "all",
+    apply_qm_filter: bool = APPLY_QM_FILTER,
+    use_manual_base: bool = False,
+    pre_slay_hash: Optional[str] = None,
+    probe_subdir: str = "NPRW",
 ) -> Path:
     """
-    Step 2 of Manual Curation:
-      1. Load manually curated units from Phy directory (phy_for_curation).
-      2. Filter by cluster_group (exclude noise; keep good + mua, or good only).
-      3. Save analyzer_manual and sorting_curated in concat_ckpt.
-      4. Split continuous spike trains per session boundary into by_session/<sess_name>/NPRW/spike_trains.npz & .mat.
+    Step 2 of Manual Curation (SpikeInterface GUI workflow):
+      1. Locate and load `curation_data.json` saved by SpikeInterface GUI (`sigui`).
+      2. Apply merges, deletions, splits, and quality labels via `spikeinterface.curation.apply_curation`.
+      3. Filter out units labeled 'noise' (if exclude_noise=True) or keep only 'good' (if good_only=True).
+      4. Save `sorting_curated` and `analyzer_manual` (with full GUI extensions) in `concat_ckpt`.
+      5. Split continuous spike trains per session boundary into `by_session/<sess_name>/NPRW/spike_trains.npz` & `.mat`.
     """
     _log("=" * 70)
-    _log("Step 2: Ingesting Manual Phy Curation into Pipeline Checkpoints...")
+    _log("Step 2: Ingesting SpikeInterface GUI Curation into Pipeline Checkpoints...")
     _log("=" * 70)
 
-    if phy_folder is None:
-        phy_folder = concat_ckpt / "phy_for_curation"
-    if not phy_folder.exists():
-        if (concat_ckpt / "phy_qm_filtered").exists():
-            phy_folder = concat_ckpt / "phy_qm_filtered"
-        elif (concat_ckpt / "phy_slay").exists():
-            phy_folder = concat_ckpt / "phy_slay"
-        else:
-            raise FileNotFoundError(f"Cannot find curated Phy directory at: {phy_folder}")
+    if curation_file is not None:
+        curation_json = Path(curation_file)
+    elif use_manual_base and (concat_ckpt / "analyzer_manual" / "spikeinterface_gui" / "curation_data.json").exists():
+        curation_json = concat_ckpt / "analyzer_manual" / "spikeinterface_gui" / "curation_data.json"
+    else:
+        curation_json = _find_sigui_curation_file(concat_ckpt, curation_file=curation_file)
 
-    _log(f"Reading manually curated sorting from: {phy_folder}...")
+    if curation_json is None or not curation_json.exists():
+        raise FileNotFoundError(
+            f"Cannot find SpikeInterface GUI curation_data.json in {concat_ckpt}. "
+            f"Open `{_sigui_cmd(concat_ckpt / 'analyzer_pre_slay', curation=True)}` and click 'Save in analyzer'."
+        )
 
-    # Determine cluster exclusions
-    exclude_groups = ["noise"] if exclude_noise else None
-    curated_sorting = se.read_phy(phy_folder, exclude_cluster_groups=exclude_groups)
+    curation_sha = _file_sha256(curation_json)
+    _log(f"Loading SpikeInterface curation from: {curation_json}")
+    curation_dict = json.loads(curation_json.read_text(encoding="utf-8"))
+    n_merges = len(curation_dict.get("merges", []))
+    n_removed = len(curation_dict.get("removed", []))
+    n_splits = len(curation_dict.get("splits", []))
+    n_labeled = len(curation_dict.get("manual_labels", []))
+    _log(f"Curation summary: {n_merges} merges, {n_removed} removed, {n_splits} splits, {n_labeled} labeled units.")
 
-    # Inspect cluster groups from cluster_group.tsv or cluster_info.tsv
-    cg_file = phy_folder / "cluster_group.tsv"
-    if not cg_file.exists():
-        cg_file = phy_folder / "cluster_info.tsv"
+    # Resolve source SortingAnalyzer matching curation_json (pass 1: pre_slay; pass 2+: analyzer_manual)
+    source_analyzer_folder = None
+    if (use_manual_base or "analyzer_manual" in curation_json.parts) and (concat_ckpt / "analyzer_manual").exists():
+        source_analyzer_folder = concat_ckpt / "analyzer_manual"
+    elif "analyzer_qm_filtered" in curation_json.parts and (concat_ckpt / "analyzer_qm_filtered").exists():
+        source_analyzer_folder = concat_ckpt / "analyzer_qm_filtered"
+    elif (concat_ckpt / "analyzer_pre_slay").exists():
+        source_analyzer_folder = concat_ckpt / "analyzer_pre_slay"
+    elif (concat_ckpt / "analyzer_qm_filtered").exists():
+        source_analyzer_folder = concat_ckpt / "analyzer_qm_filtered"
 
-    if cg_file.exists():
-        try:
-            df_cg = pd.read_csv(cg_file, sep="\t")
-            group_col = "group" if "group" in df_cg.columns else ("KSLabel" if "KSLabel" in df_cg.columns else None)
-            id_col = "cluster_id" if "cluster_id" in df_cg.columns else df_cg.columns[0]
-            if group_col:
-                counts = df_cg[group_col].value_counts().to_dict()
-                _log(f"Phy cluster groups summary: {counts}")
-                if good_only:
-                    good_ids = df_cg[df_cg[group_col].astype(str).str.lower() == "good"][id_col].tolist()
-                    good_ids_kept = [u for u in good_ids if u in curated_sorting.unit_ids]
-                    curated_sorting = curated_sorting.select_units(good_ids_kept)
-                    _log(f"Filtered strictly to 'good' clusters: {len(good_ids_kept)} units kept.")
-        except Exception as e:
-            _log(f"Note reading cluster group info: {e}")
+    if source_analyzer_folder is None:
+        raise FileNotFoundError(f"Cannot find source SortingAnalyzer in: {concat_ckpt}")
+
+    is_iterative_manual = source_analyzer_folder.name == "analyzer_manual"
+    if is_iterative_manual:
+        hist_dir = concat_ckpt / "curation_history"
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(curation_json, hist_dir / f"manual_pass_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+
+    _log(f"Loading source SortingAnalyzer from: {source_analyzer_folder}...")
+    source_analyzer = si.load_sorting_analyzer(source_analyzer_folder)
+    base_sorting = source_analyzer.sorting
+    _log(f"Pre-curation unit count: {len(base_sorting.unit_ids)}")
+
+    # Apply SpikeInterface curation (labels -> removals -> merges -> splits)
+    curated_sorting = scur.apply_curation(
+        base_sorting,
+        curation_dict,
+        censor_ms=None,
+        new_id_strategy="append",
+        verbose=True,
+    )
+
+    # Filter based on 'quality' property if assigned in SpikeInterface GUI
+    if "quality" in curated_sorting.get_property_keys():
+        qualities = curated_sorting.get_property("quality")
+        q_counts: Dict[str, int] = {}
+        keep_ids = []
+        for uid, q_val in zip(curated_sorting.unit_ids, qualities):
+            q_str = str(q_val).strip().lower() if q_val is not None else ""
+            label_key = q_str if q_str else "unlabeled"
+            q_counts[label_key] = q_counts.get(label_key, 0) + 1
+
+            if good_only:
+                if q_str == "good":
+                    keep_ids.append(uid)
+            elif exclude_noise:
+                if q_str != "noise":
+                    keep_ids.append(uid)
+            else:
+                keep_ids.append(uid)
+
+        _log(f"SpikeInterface quality labels after merges/removals: {q_counts}")
+        if len(keep_ids) < len(curated_sorting.unit_ids):
+            curated_sorting = curated_sorting.select_units(keep_ids)
+            _log(
+                f"Filtered by quality labels (good_only={good_only}, exclude_noise={exclude_noise}): "
+                f"{len(keep_ids)} units retained."
+            )
 
     n_curated_units = curated_sorting.get_num_units()
-    _log(f"Loaded {n_curated_units} manually curated units.")
+    _log(f"Final curated sorting has {n_curated_units} units.")
 
-    # Save sorting_curated
+    # Save sorting_curated (stage via temp folder if source was inside concat_ckpt)
     curated_folder = concat_ckpt / "sorting_curated"
+    curated_tmp = concat_ckpt / "sorting_curated_tmp"
+    if curated_tmp.exists():
+        shutil.rmtree(curated_tmp, ignore_errors=True)
+    curated_sorting.save(folder=curated_tmp, overwrite=True)
+
+    # Release source_analyzer recording reference check before staging analyzer_manual
+    rec_obj = None
+    for cand_rec_name in ("rec_corrected_saved", "rec_concat_saved"):
+        cand_rec_path = concat_ckpt / cand_rec_name
+        if cand_rec_path.exists():
+            try:
+                rec_obj = si.load(cand_rec_path)
+                break
+            except Exception:
+                rec_obj = None
+
+    if rec_obj is None:
+        try:
+            rec_obj = source_analyzer.recording
+        except Exception:
+            rec_obj = None
+
+    # Release references to old analyzer_manual before swapping on Windows
+    del source_analyzer, base_sorting
+    gc.collect()
+
     if curated_folder.exists():
         shutil.rmtree(curated_folder, ignore_errors=True)
-    curated_sorting.save(folder=curated_folder, format="binary_folder")
+    shutil.move(str(curated_tmp), str(curated_folder))
+    curated_sorting = si.load(curated_folder)
     _log(f"Saved curated SpikeInterface sorting -> {curated_folder}")
 
-    # Build and save analyzer_manual if recording is available
-    rec_corrected_saved = concat_ckpt / "rec_corrected_saved"
-    rec_obj = None
-    if rec_corrected_saved.exists():
-        try:
-            rec_obj = si.load(rec_corrected_saved)
-        except Exception:
-            rec_obj = None
-
-    if rec_obj is None and (concat_ckpt / "analyzer_qm_filtered").exists():
-        try:
-            prev_analyzer = si.load_sorting_analyzer(concat_ckpt / "analyzer_qm_filtered")
-            rec_obj = prev_analyzer.recording
-        except Exception:
-            rec_obj = None
-
-    if rec_obj is None and (concat_ckpt / "analyzer_pre_slay").exists():
-        try:
-            prev_analyzer = si.load_sorting_analyzer(concat_ckpt / "analyzer_pre_slay")
-            rec_obj = prev_analyzer.recording
-        except Exception:
-            rec_obj = None
-
     manual_analyzer_folder = concat_ckpt / "analyzer_manual"
-    if manual_analyzer_folder.exists():
-        shutil.rmtree(manual_analyzer_folder, ignore_errors=True)
+    manual_analyzer_tmp = concat_ckpt / "analyzer_manual_tmp"
+    if manual_analyzer_tmp.exists():
+        shutil.rmtree(manual_analyzer_tmp, ignore_errors=True)
 
-    if rec_obj is not None:
+    unit_chan_meta: Dict[str, Any] = {}
+    if rec_obj is not None and n_curated_units > 0:
         try:
-            _log(f"Computing SortingAnalyzer for manually curated units -> {manual_analyzer_folder}...")
+            _log(f"Computing SortingAnalyzer & full GUI views for curated units -> {manual_analyzer_folder}...")
+            n_jobs = PARAMS.parallel_jobs if PARAMS and hasattr(PARAMS, "parallel_jobs") else 7
+            chunk = PARAMS.chunk if PARAMS and hasattr(PARAMS, "chunk") else "10s"
+            si.set_global_job_kwargs(n_jobs=n_jobs, chunk_duration=chunk, progress_bar=True)
+
             analyzer_manual = si.create_sorting_analyzer(
-                curated_sorting, rec_obj,
+                curated_sorting,
+                rec_obj,
                 format="binary_folder",
-                folder=manual_analyzer_folder,
+                folder=manual_analyzer_tmp,
                 overwrite=True,
             )
-            analyzer_manual.compute(
-                ["random_spikes", "waveforms", "templates", "noise_levels", "quality_metrics"],
-            )
-            _log(f"Saved analyzer_manual with {len(analyzer_manual.unit_ids)} units.")
+            _ensure_sigui_extensions(analyzer_manual)
+            n_manual_units = len(analyzer_manual.unit_ids)
+            # Extract per-unit peak channel metadata for downstream scripts (especially UA grids)
+            try:
+                if analyzer_manual.has_extension("templates"):
+                    tpls = np.asarray(analyzer_manual.get_extension("templates").get_data())
+                    ch_ids_an = [str(c) for c in analyzer_manual.channel_ids]
+                    pk_ch_ids = []
+                    for u_i in range(len(analyzer_manual.unit_ids)):
+                        pk_i = int(np.argmax(np.ptp(tpls[u_i], axis=0)))
+                        pk_ch_ids.append(ch_ids_an[pk_i] if pk_i < len(ch_ids_an) else "")
+                    unit_chan_meta["unit_channel_ids"] = np.asarray(pk_ch_ids, dtype=object)
+            except Exception:
+                pass
+            del analyzer_manual
+            gc.collect()
+
+            if manual_analyzer_folder.exists():
+                shutil.rmtree(manual_analyzer_folder, ignore_errors=True)
+            shutil.move(str(manual_analyzer_tmp), str(manual_analyzer_folder))
+            _log(f"Saved analyzer_manual with {n_manual_units} units (correlograms, spike_amplitudes, PCA ready).")
         except Exception as e:
             _log(f"Note: Could not compute full analyzer_manual extensions: {e}")
     else:
-        _log("Note: Recording object not found; saved sorting_curated without analyzer extensions.")
+        _log("Note: Recording object not found or 0 units; saved sorting_curated without analyzer_manual.")
 
     # Split continuous spike trains per session boundary
     session_index_file = concat_ckpt / "session_index.pkl"
@@ -438,8 +739,29 @@ def apply_manual_curation(
         session_boundaries = s_idx["session_boundaries"]
         fs = s_idx["fs"]
 
+        extra_npz: Dict[str, Any] = {}
+        extra_mat: Dict[str, Any] = {}
+        if "unit_channel_ids" in unit_chan_meta:
+            pk_chs = list(unit_chan_meta["unit_channel_ids"])
+            extra_npz["unit_channel_ids"] = np.asarray(pk_chs, dtype=object)
+            extra_mat["unit_channel_ids"] = np.asarray(pk_chs, dtype=object)
+            chan_meta_lookup = s_idx.get("chan_meta", {})
+            if chan_meta_lookup:
+                elecs = [int(chan_meta_lookup.get(c, {}).get("electrode_id", -1)) for c in pk_chs]
+                nsps = [int(chan_meta_lookup.get(c, {}).get("nsp_id", -1)) for c in pk_chs]
+                extra_npz["unit_electrode_ids"] = np.asarray(elecs, dtype=np.int32)
+                extra_npz["unit_nsp_ids"] = np.asarray(nsps, dtype=np.int32)
+                extra_mat["unit_electrode_ids"] = np.asarray(elecs, dtype=np.int32)
+                extra_mat["unit_nsp_ids"] = np.asarray(nsps, dtype=np.int32)
+        for meta_k in ("array_name", "port"):
+            if meta_k in s_idx and s_idx[meta_k] is not None:
+                extra_npz[meta_k] = s_idx[meta_k]
+                extra_mat[meta_k] = s_idx[meta_k]
+
         if spikesorting_root is None:
             spikesorting_root = concat_ckpt.parent
+        if by_session_dir is None:
+            by_session_dir = spikesorting_root / ("by_session" if cond_tag == "all" else f"by_session_{cond_tag}")
 
         for i, s_name in enumerate(sess_names_kept):
             t_start = int(session_boundaries[i])
@@ -451,20 +773,111 @@ def apply_manual_curation(
                 mask = (st >= t_start) & (st < t_end)
                 spike_trains[str(uid)] = st[mask] - t_start
 
-            out_sess_dir = spikesorting_root / "by_session" / s_name / "NPRW"
+            out_sess_dir = by_session_dir / s_name / probe_subdir
             out_sess_dir.mkdir(parents=True, exist_ok=True)
 
-            savemat(out_sess_dir / "spike_trains.mat", {f"unit_{k}": v for k, v in spike_trains.items()} | {"fs": fs})
-            np.savez(out_sess_dir / "spike_trains.npz", **{f"unit_{k}": v for k, v in spike_trains.items()}, fs=fs)
+            savemat(out_sess_dir / "spike_trains.mat", {f"unit_{k}": v for k, v in spike_trains.items()} | {"fs": fs} | extra_mat)
+            np.savez(out_sess_dir / "spike_trains.npz", **{f"unit_{k}": v for k, v in spike_trains.items()}, fs=fs, **extra_npz)
             _log(f"  [{s_name}] Saved curated spike trains ({len(spike_trains)} units) -> {out_sess_dir}")
+
+            if cond_tag != "all" and probe_subdir == "NPRW":
+                main_sess_dir = spikesorting_root / "by_session" / s_name / probe_subdir
+                main_sess_dir.mkdir(parents=True, exist_ok=True)
+                np.savez(main_sess_dir / f"spike_trains_{cond_tag}.npz", **{f"unit_{k}": v for k, v in spike_trains.items()}, fs=fs, **extra_npz)
+                savemat(main_sess_dir / f"spike_trains_{cond_tag}.mat", {f"unit_{k}": v for k, v in spike_trains.items()} | {"fs": fs} | extra_mat)
     else:
         _log(f"Warning: {session_index_file} not found; skipping session spike train splitting.")
 
+    # Record applied curation fingerprint so unchanged re-runs skip recomputation
+    if pre_slay_hash is None:
+        pre_cand = _find_sigui_curation_file(concat_ckpt)
+        pre_slay_hash = _file_sha256(pre_cand) if (pre_cand and pre_cand.exists()) else None
+    applied_meta = {
+        "curation_file": str(curation_json),
+        "source": "analyzer_manual" if is_iterative_manual else "analyzer_pre_slay",
+        "sha256": curation_sha,
+        "pre_slay_sha256": curation_sha if not is_iterative_manual else pre_slay_hash,
+        "manual_sha256": curation_sha if is_iterative_manual else None,
+        "good_only": good_only,
+        "exclude_noise": exclude_noise,
+        "n_units": int(n_curated_units),
+        "timestamp": datetime.now().isoformat(),
+    }
+    try:
+        with open(concat_ckpt / ".curation_applied.json", "w") as f:
+            json.dump(applied_meta, f, indent=2)
+    except Exception as e:
+        _log(f"Note writing .curation_applied.json: {e}")
+
     _log("=" * 70)
     _log("Manual Curation Ingestion Completed Successfully!")
-    _log(f"Next step: Run segment_sorted_units_by_condition.py to segment into PeriStim_sorted.")
+    if (concat_ckpt / "analyzer_manual").exists():
+        _log("To inspect or refine your post-split/curated units in SpikeInterface GUI, run:")
+        _log(f"  {_sigui_cmd(concat_ckpt / 'analyzer_manual', curation=True)}")
+    _log("Next step: Enable segment_sorted_units_by_condition.py and plot_inta_reaching.py in VELES.")
     _log("=" * 70)
     return curated_folder
+
+
+def resolve_pending_curation(
+    concat_ckpt: Path,
+    curation_file: Optional[Path] = None,
+    good_only: bool = GOOD_ONLY,
+) -> Tuple[str, Optional[Path], Optional[str]]:
+    """
+    Determine curation workflow state for concat_ckpt:
+      Returns (action, curation_json_path, pre_slay_hash) where action is one of:
+        - 'apply_pre_slay': new/changed pass-1 curation in analyzer_pre_slay / qm_filtered
+        - 'apply_manual': new/changed follow-up curation in analyzer_manual
+        - 'up_to_date': saved curations match .curation_applied.json and outputs exist
+        - 'prepare': no real saved curation exists yet
+    """
+    found_curation = _find_sigui_curation_file(concat_ckpt, curation_file=curation_file)
+    has_real_curation = _has_real_sigui_curation(found_curation)
+    manual_analyzer_dir = concat_ckpt / "analyzer_manual"
+    manual_curation_json = manual_analyzer_dir / "spikeinterface_gui" / "curation_data.json"
+    has_manual_pass = _has_real_sigui_curation(manual_curation_json) and manual_analyzer_dir.exists()
+
+    applied_marker = concat_ckpt / ".curation_applied.json"
+    curated_exists = (concat_ckpt / "sorting_curated").exists()
+    analyzer_manual_exists = manual_analyzer_dir.exists()
+    prev: Dict[str, Any] = {}
+    if applied_marker.exists():
+        try:
+            prev = json.loads(applied_marker.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+
+    if has_real_curation and found_curation is not None:
+        pre_hash = _file_sha256(found_curation)
+        prev_pre_hash = prev.get("pre_slay_sha256") or (
+            prev.get("sha256") if prev.get("source", "analyzer_pre_slay") == "analyzer_pre_slay" else None
+        )
+        pre_already_applied = (
+            applied_marker.exists()
+            and curated_exists
+            and analyzer_manual_exists
+            and prev_pre_hash == pre_hash
+            and prev.get("good_only") == good_only
+        )
+
+        if pre_already_applied and has_manual_pass:
+            manual_hash = _file_sha256(manual_curation_json)
+            if manual_hash != prev.get("manual_sha256") or prev.get("good_only") != good_only:
+                return "apply_manual", manual_curation_json, pre_hash
+
+        if pre_already_applied:
+            return "up_to_date", found_curation, pre_hash
+
+        return "apply_pre_slay", found_curation, pre_hash
+
+    if has_manual_pass:
+        manual_hash = _file_sha256(manual_curation_json)
+        if not (applied_marker.exists() and curated_exists and analyzer_manual_exists and manual_hash == prev.get("manual_sha256") and prev.get("good_only") == good_only):
+            return "apply_manual", manual_curation_json, None
+        return "up_to_date", manual_curation_json, None
+
+    return "prepare", None, None
 
 
 def postprocess_sorting(
@@ -473,71 +886,125 @@ def postprocess_sorting(
     min_firing_rate: float = MIN_FIRING_RATE,
     min_snr: float = MIN_SNR,
     max_rp_contamination: float = MAX_RP_CONTAMINATION,
-    mode: str = "auto",  # 'auto', 'export', 'apply'
-    phy_folder: Optional[Path] = None,
+    mode: str = "auto",  # 'auto', 'prepare'/'export', 'apply'
+    curation_file: Optional[Path] = None,
     good_only: bool = False,
+    by_session_dir: Optional[Path] = None,
+    cond_tag: str = "all",
+    apply_qm_filter: bool = APPLY_QM_FILTER,
+    launch_gui: bool = False,
+    probe_subdir: str = "NPRW",
 ) -> Path:
     """
-    Manual curation post-processing workflow:
-      - mode='export': filter with quality metrics and export to phy_for_curation
-      - mode='apply': ingest curated results from Phy into pipeline
-      - mode='auto': if cluster_group.tsv exists in phy_for_curation, apply curation; else export.
+    Manual curation post-processing workflow (SpikeInterface GUI):
+      - mode='prepare' / 'export': prepare analyzer for SpikeInterface GUI curation.
+      - mode='apply': ingest saved curation_data.json into pipeline checkpoints.
+      - mode='auto':
+          * If curation_data.json exists with manual curation actions:
+              - Skip recomputation if already applied with identical hash & flags.
+              - Otherwise ingest curation_data.json into sorting_curated & analyzer_manual.
+          * Else:
+              - Ensure analyzer extensions for SpikeInterface GUI exist and print `sigui` launch command.
     """
-    target_phy = phy_folder or (concat_ckpt / "phy_for_curation")
-    cg_file = target_phy / "cluster_group.tsv"
-
-    if mode == "export":
-        return export_for_manual_curation(
+    if mode in ("export", "prepare"):
+        return prepare_for_manual_curation(
             concat_ckpt=concat_ckpt,
             min_firing_rate=min_firing_rate,
             min_snr=min_snr,
             max_rp_contamination=max_rp_contamination,
-            phy_output_folder=target_phy,
+            apply_qm_filter=apply_qm_filter,
+            reset_applied=True,
+            launch_gui=launch_gui,
         )
     elif mode == "apply":
         return apply_manual_curation(
             concat_ckpt=concat_ckpt,
-            phy_folder=target_phy,
+            curation_file=curation_file,
             spikesorting_root=spikesorting_root,
             good_only=good_only,
+            by_session_dir=by_session_dir,
+            cond_tag=cond_tag,
+            apply_qm_filter=apply_qm_filter,
+            probe_subdir=probe_subdir,
         )
     else:
-        # Auto-detect mode
-        if target_phy.exists() and cg_file.exists():
-            _log(f"Detected existing manual curation in: {target_phy}")
-            _log("Applying manual Phy curation to pipeline checkpoints...")
+        action, cur_json, pre_hash = resolve_pending_curation(
+            concat_ckpt=concat_ckpt,
+            curation_file=curation_file,
+            good_only=good_only,
+        )
+        manual_analyzer_dir = concat_ckpt / "analyzer_manual"
+
+        if action == "apply_manual" and cur_json is not None:
+            _log(f"Detected second-pass SpikeInterface curation in: {cur_json}")
+            _log("Applying iterative manual curation pass onto analyzer_manual...")
             return apply_manual_curation(
                 concat_ckpt=concat_ckpt,
-                phy_folder=target_phy,
+                curation_file=cur_json,
                 spikesorting_root=spikesorting_root,
                 good_only=good_only,
+                by_session_dir=by_session_dir,
+                cond_tag=cond_tag,
+                apply_qm_filter=apply_qm_filter,
+                use_manual_base=True,
+                pre_slay_hash=pre_hash,
+                probe_subdir=probe_subdir,
             )
+        elif action == "apply_pre_slay" and cur_json is not None:
+            _log(f"Detected SpikeInterface GUI curation in: {cur_json}")
+            _log("Applying SpikeInterface curation to pipeline checkpoints...")
+            return apply_manual_curation(
+                concat_ckpt=concat_ckpt,
+                curation_file=cur_json,
+                spikesorting_root=spikesorting_root,
+                good_only=good_only,
+                by_session_dir=by_session_dir,
+                cond_tag=cond_tag,
+                apply_qm_filter=apply_qm_filter,
+                pre_slay_hash=pre_hash,
+                probe_subdir=probe_subdir,
+            )
+        elif action == "up_to_date" and cur_json is not None:
+            _log(f"SpikeInterface curation already applied and up-to-date ({cur_json.name}).")
+            try:
+                an_manual = si.load_sorting_analyzer(manual_analyzer_dir)
+                _ensure_sigui_extensions(an_manual)
+                del an_manual
+                gc.collect()
+            except Exception as e:
+                _log(f"Note checking analyzer_manual extensions: {e}")
+            _log(f"Inspect or refine curated units with: {_sigui_cmd(manual_analyzer_dir, curation=True)}")
+            return concat_ckpt / "sorting_curated"
         else:
-            _log("No manual curation detected yet.")
-            _log("Exporting QM-filtered dataset for manual curation in Phy...")
-            return export_for_manual_curation(
+            _log(f"No SpikeInterface GUI curation saved yet in {concat_ckpt}.")
+            return prepare_for_manual_curation(
                 concat_ckpt=concat_ckpt,
                 min_firing_rate=min_firing_rate,
                 min_snr=min_snr,
                 max_rp_contamination=max_rp_contamination,
-                phy_output_folder=target_phy,
+                apply_qm_filter=apply_qm_filter,
+                reset_applied=False,
+                launch_gui=launch_gui,
             )
 
 
 def run_sort_nprw(
     session_loc: Optional[Path] = None,
-    overwrite: bool = True,
+    overwrite: bool = False,
     process_only: Optional[List[int]] = None,
     postprocess_only: Optional[bool] = None,
-    curation_mode: str = "auto",  # 'auto', 'export', 'apply'
-    phy_folder: Optional[Path] = None,
+    curation_mode: str = "auto",  # 'auto', 'prepare'/'export', 'apply'
+    curation_file: Optional[Path] = None,
     good_only: bool = False,
     min_firing_rate: float = MIN_FIRING_RATE,
     min_snr: float = MIN_SNR,
     max_rp_contamination: float = MAX_RP_CONTAMINATION,
+    apply_qm_filter: bool = APPLY_QM_FILTER,
+    launch_gui: bool = False,
 ) -> Path:
     """
     Execute end-to-end spike sorting with Kilosort4 on NPRW concatenated recordings.
+    Supports concatenating only select conditions (PROCESS_ONLY) for dedicated comparison.
     """
     if postprocess_only is None:
         postprocess_only = POSTPROCESS_ONLY
@@ -546,6 +1013,9 @@ def run_sort_nprw(
             raise ValueError("SESSION_LOC must be provided or configured in params.yaml.")
         session_loc = Path(SESSION_LOC)
 
+    # Resolve process_only from argument, environment (RCP_PROCESS_ONLY), or params
+    process_only = resolve_process_only(process_only, params_obj=PARAMS)
+
     out_base = session_loc / "results"
     intan_root = session_loc / "Intan"
     nprw_aux_data = out_base / "aux_data" / "NPRW"
@@ -553,8 +1023,7 @@ def run_sort_nprw(
 
     spikesorting_root = out_base / "checkpoints" / "spikesorting"
     blanked_dir = spikesorting_root / "NPRW_blanked_sessions"
-    drift_ckpt = spikesorting_root / "NPRW_drift"
-    concat_ckpt = spikesorting_root / "NPRW_concat_blanking"
+    tag, concat_ckpt, drift_ckpt, by_session_dir, peri_sorted_dir = get_spikesorting_paths(spikesorting_root, process_only)
 
     spikesorting_root.mkdir(parents=True, exist_ok=True)
     blanked_dir.mkdir(parents=True, exist_ok=True)
@@ -562,8 +1031,22 @@ def run_sort_nprw(
     nprw_aux_data.mkdir(parents=True, exist_ok=True)
     concat_ckpt.parent.mkdir(parents=True, exist_ok=True)
 
-    if postprocess_only:
-        _log(f"Running manual curation workflow (mode='{curation_mode}') on: {concat_ckpt}")
+    _log("=" * 70)
+    _log(f"SPIKE SORTING SCOPE: [{tag}] ({'all conditions' if tag == 'all' else f'conditions: {process_only}'})")
+    _log(f"Checkpoints directory: {concat_ckpt}")
+    _log("=" * 70)
+
+    has_existing = (
+        (concat_ckpt / "analyzer_pre_slay").exists()
+        or (concat_ckpt / "analyzer_qm_filtered").exists()
+        or (concat_ckpt / "sorting_pre_curation").exists()
+        or (concat_ckpt / "sorting_curated").exists()
+        or (concat_ckpt / "folder_KS4").exists()
+    )
+
+    if (postprocess_only or not overwrite) and has_existing:
+        _log(f"Existing sorting detected at {concat_ckpt} (overwrite={overwrite}).")
+        _log(f"Running SpikeInterface manual curation workflow (mode='{curation_mode}') on: {concat_ckpt}")
         postprocess_sorting(
             concat_ckpt=concat_ckpt,
             spikesorting_root=spikesorting_root,
@@ -571,8 +1054,12 @@ def run_sort_nprw(
             min_snr=min_snr,
             max_rp_contamination=max_rp_contamination,
             mode=curation_mode,
-            phy_folder=phy_folder,
+            curation_file=curation_file,
             good_only=good_only,
+            by_session_dir=by_session_dir,
+            cond_tag=tag,
+            apply_qm_filter=apply_qm_filter,
+            launch_gui=launch_gui,
         )
         return concat_ckpt
 
@@ -728,9 +1215,11 @@ def run_sort_nprw(
             try:
                 loaded = np.load(stim_npz_path, allow_pickle=True)
                 stim_arrays = {k: loaded[k] for k in loaded.files if k != "meta"}
+                _log(f"  [{s_name}] Loaded cached stim_stream.npz")
             except Exception as e:
                 _log(f"  [{s_name}] Warning: could not load stim_stream.npz: {e}")
-        else:
+
+        if stim_arrays is None:
             try:
                 stim_arrays = rcp.extract_stim_npz(
                     sess=s_folder,
@@ -830,21 +1319,21 @@ def run_sort_nprw(
     )
     _log(f"Raw Kilosort4 sorting produced {len(sorting.unit_ids)} units.")
 
-    # 10. Automated Curation
-    _log("Step 6: Automated curation (removing duplicate, excess, and redundant spikes)...")
+    # 10. Automated Cleanup (Pre-Curation)
+    _log("Step 6: Automated cleanup (removing duplicate, excess, and redundant spikes)...")
     sorting = scur.remove_duplicated_spikes(sorting)
     sorting = scur.remove_excess_spikes(sorting, rec_corrected_saved)
     sorting = scur.remove_redundant_units(sorting, align=False, remove_strategy="max_spikes")
 
-    curated_folder = concat_ckpt / "sorting_curated"
-    if curated_folder.exists():
-        shutil.rmtree(curated_folder, ignore_errors=True)
-    sorting.save(folder=curated_folder, overwrite=True)
-    sorting = si.load(curated_folder)
-    _log(f"Curated sorting retained {len(sorting.unit_ids)} distinct units.")
+    precuration_folder = concat_ckpt / "sorting_pre_curation"
+    if precuration_folder.exists():
+        shutil.rmtree(precuration_folder, ignore_errors=True)
+    sorting.save(folder=precuration_folder, overwrite=True)
+    sorting = si.load(precuration_folder)
+    _log(f"Pre-curation sorting retained {len(sorting.unit_ids)} distinct candidate units.")
 
-    # 11. SortingAnalyzer & Quality Metrics
-    _log("Step 7: Computing SortingAnalyzer & quality metrics (SNR, firing rate, rp_violation)...")
+    # 11. SortingAnalyzer & Extensions for SpikeInterface GUI Curation
+    _log("Step 7: Computing SortingAnalyzer & SpikeInterface GUI extensions (waveforms, PCs, similarity, QM)...")
     analyzer_folder = concat_ckpt / "analyzer_pre_slay"
     if analyzer_folder.exists():
         shutil.rmtree(analyzer_folder, ignore_errors=True)
@@ -866,10 +1355,13 @@ def run_sort_nprw(
             "unit_locations",
             "correlograms",
             "isi_histograms",
+            "principal_components",
+            "template_similarity",
             "quality_metrics",
         ],
         extension_params={
             "correlograms": {"bin_ms": 0.5},
+            "principal_components": {"n_components": 3, "mode": "by_channel_local"},
             "quality_metrics": {
                 "metric_names": ["snr", "firing_rate", "rp_violation"],
                 "metric_params": {"rp_violation": {"refractory_period_ms": 0.5}},
@@ -877,74 +1369,56 @@ def run_sort_nprw(
         },
     )
 
-    # Export to Phy
-    phy_folder = concat_ckpt / "phy_pre_slay"
-    export_to_phy(analyzer_precuration, output_folder=phy_folder, compute_pc_features=False, copy_binary=False, remove_if_exists=True)
-    _log(f"Phy export complete -> {phy_folder}")
-
-    # 12. Manual Curation Preparation (QM Filtering & Phy Export)
-    phy_curation_folder = postprocess_sorting(
+    # 12. Manual Curation Preparation (SpikeInterface GUI)
+    curation_analyzer_folder = postprocess_sorting(
         concat_ckpt=concat_ckpt,
         spikesorting_root=spikesorting_root,
         min_firing_rate=min_firing_rate,
         min_snr=min_snr,
         max_rp_contamination=max_rp_contamination,
-        mode="export",
-        phy_folder=concat_ckpt / "phy_for_curation",
+        mode="prepare",
+        curation_file=curation_file,
+        by_session_dir=by_session_dir,
+        cond_tag=tag,
+        apply_qm_filter=apply_qm_filter,
+        launch_gui=launch_gui,
     )
 
-    # Update pipeline status if available
+    # Update pipeline status if available (only mark main sort_nprw done if running 'all')
     try:
-        from RCP_analysis.python.functions.utils import update_status_cell
-        update_status_cell(PARAMS.monkey, PARAMS.session, "sort_nprw", "done")
-        _log("Updated data_status_reaching.csv: sort_nprw = done")
+        if tag == "all":
+            update_status_cell(PARAMS.monkey, PARAMS.session, "sort_nprw", "done")
+            _log("Updated data_status_reaching.csv: sort_nprw = done")
+        else:
+            _log(f"Spike sorting complete for subset [{tag}]. Main 'sort_nprw' status cell preserved.")
     except Exception as e:
         _log(f"Status update note: {e}")
 
     _log("=" * 70)
     _log("Kilosort4 Spike Sorting Pipeline Completed Successfully!")
     _log(f"Checkpoints exported to: {concat_ckpt}")
-    _log(f"Cleaned Phy dataset ready for manual curation in: {phy_curation_folder}")
+    _log(f"SpikeInterface GUI ready for manual curation on: {curation_analyzer_folder}")
     _log("=" * 70)
     return concat_ckpt
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Full NPRW spike sorting with Kilosort4 & DREDge motion correction (Manual Curation Workflow).")
-    parser.add_argument("--session-dir", type=str, default=None, help="Path to session directory.")
-    parser.add_argument("--overwrite", action="store_true", default=True, help="Overwrite existing sorting results.")
-    parser.add_argument("--process-only", nargs="*", type=int, default=None, help="BR indices to process exclusively.")
-    parser.add_argument("--postprocess-only", action="store_true", default=None, help="Run only post-processing on existing analyzer.")
-    parser.add_argument("--export-curation", "--export-phy", dest="export_curation", action="store_true", default=False, help="Export QM-filtered sorting to Phy for manual curation.")
-    parser.add_argument("--apply-curation", "--apply-phy", dest="apply_curation", action="store_true", default=False, help="Apply manual Phy curation into pipeline checkpoints.")
-    parser.add_argument("--phy-dir", dest="phy_dir", type=Path, default=None, help="Custom Phy directory path.")
-    parser.add_argument("--good-only", dest="good_only", action="store_true", default=False, help="Keep only units marked 'good' (exclude MUA as well as noise).")
-    parser.add_argument("--min-fr", type=float, default=MIN_FIRING_RATE, help=f"Minimum firing rate threshold in Hz (default: {MIN_FIRING_RATE}).")
-    parser.add_argument("--min-snr", type=float, default=MIN_SNR, help=f"Minimum SNR threshold (default: {MIN_SNR}).")
-    parser.add_argument("--max-rp", type=float, default=MAX_RP_CONTAMINATION, help=f"Maximum RP contamination threshold (default: {MAX_RP_CONTAMINATION}).")
-    args = parser.parse_args()
-
-    sess_dir = Path(args.session_dir) if args.session_dir else None
-
-    curation_mode = "auto"
-    if args.export_curation:
-        curation_mode = "export"
-    elif args.apply_curation:
-        curation_mode = "apply"
-
-    run_postprocess = True if (args.postprocess_only or args.export_curation or args.apply_curation or POSTPROCESS_ONLY) else False
+    """VELES entry point (no standalone CLI flags; configured via module constants and VELES env/PARAMS)."""
+    proc_only = resolve_process_only(params_obj=PARAMS)
 
     run_sort_nprw(
-        session_loc=sess_dir,
-        overwrite=args.overwrite,
-        process_only=args.process_only,
-        postprocess_only=run_postprocess,
-        curation_mode=curation_mode,
-        phy_folder=args.phy_dir,
-        good_only=args.good_only,
-        min_firing_rate=args.min_fr,
-        min_snr=args.min_snr,
-        max_rp_contamination=args.max_rp,
+        session_loc=None,
+        overwrite=OVERWRITE,
+        process_only=proc_only,
+        postprocess_only=POSTPROCESS_ONLY,
+        curation_mode=CURATION_MODE,
+        curation_file=None,
+        good_only=GOOD_ONLY,
+        min_firing_rate=MIN_FIRING_RATE,
+        min_snr=MIN_SNR,
+        max_rp_contamination=MAX_RP_CONTAMINATION,
+        apply_qm_filter=APPLY_QM_FILTER,
+        launch_gui=LAUNCH_GUI,
     )
 
 
