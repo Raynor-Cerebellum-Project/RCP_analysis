@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import gc
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -39,8 +38,8 @@ if str(_SCRIPT_DIR) not in sys.path:
 from preprocessing_scripts.sort_nprw_kilosort4 import (  # noqa: E402
     PARAMS,
     SESSION_LOC,
-    _SIGUI_LAYOUT_FILE,
     _ensure_sigui_extensions,
+    _launch_sigui,
     get_spikesorting_paths,
     resolve_pending_curation,
     resolve_process_only,
@@ -71,32 +70,6 @@ def _pick_target_analyzer(concat_ckpt: Path) -> Optional[Path]:
         if cand.exists():
             return cand
     return None
-
-
-def _launch_sigui(analyzer_dir: Path) -> int:
-    """Launch SpikeInterface GUI with curation enabled and custom layout, waiting until closed."""
-    args = [str(analyzer_dir), "--curation"]
-    if _SIGUI_LAYOUT_FILE.exists():
-        args.extend(["--layout-file", str(_SIGUI_LAYOUT_FILE)])
-
-    sigui_exe = shutil.which("sigui")
-    if sigui_exe:
-        cmd = [sigui_exe, *args]
-    else:
-        cmd = [
-            sys.executable,
-            "-c",
-            "import sys; from spikeinterface_gui.main import run_mainwindow_cli; "
-            "sys.argv = ['sigui'] + sys.argv[1:]; run_mainwindow_cli()",
-            *args,
-        ]
-
-    _log(f"Launching SpikeInterface GUI on: {analyzer_dir.name}")
-    if _SIGUI_LAYOUT_FILE.exists():
-        _log(f"Using layout: {_SIGUI_LAYOUT_FILE}")
-    _log("Tip: Make your edits, click 'Save in analyzer', then close the window.")
-    proc = subprocess.run(cmd, check=False)
-    return int(proc.returncode)
 
 
 def main() -> None:
@@ -140,9 +113,7 @@ def main() -> None:
     gc.collect()
 
     _log(f"Opening {target_analyzer.name} ({n_units} units) in SpikeInterface GUI...")
-    rc = _launch_sigui(target_analyzer)
-    if rc != 0:
-        _log(f"SpikeInterface GUI exited with code {rc}.")
+    _launch_sigui(target_analyzer, tag_lbl="spikeinterface_curation")
 
     # 4. Report next action based on whether user saved changes before closing
     post_action, post_json, _ = resolve_pending_curation(concat_ckpt)

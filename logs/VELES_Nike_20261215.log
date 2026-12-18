@@ -1,0 +1,161 @@
+================================================================================
+VELES RUN START: 12/15/2026 12:58:15
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/sort_ua_arrays.py
+================================================================================
+[12/15/2026 12:58:15] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] IN-PROGRESS
+[12/15/2026 13:00:53] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] FINISHED: 12/15/2026 13:00:53
+
+================================================================================
+VELES RUN START: 12/15/2026 13:21:58
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/sort_ua_arrays.py
+================================================================================
+[12/15/2026 13:21:58] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] IN-PROGRESS
+[12/15/2026 13:33:04] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] FINISHED: 12/15/2026 13:33:04
+
+================================================================================
+VELES RUN START: 12/15/2026 13:33:09
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/sort_ua_arrays.py
+================================================================================
+[12/15/2026 13:33:09] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] IN-PROGRESS
+[12/15/2026 13:40:44] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] FINISHED: 12/15/2026 13:40:44
+
+================================================================================
+VELES RUN START: 12/15/2026 13:40:52
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/sort_ua_arrays.py
+  - preprocessing_scripts/ua_spikeinterface_curation.py
+  - preprocessing_scripts/segment_ua_sorted_units_by_condition.py
+================================================================================
+[12/15/2026 13:40:52] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] IN-PROGRESS
+[12/15/2026 13:41:07] [NRR_RW012] [preprocessing_scripts/sort_ua_arrays.py] FINISHED: 12/15/2026 13:41:07
+[12/15/2026 13:41:07] [NRR_RW012] [preprocessing_scripts/ua_spikeinterface_curation.py] IN-PROGRESS
+[12/15/2026 13:41:21] [NRR_RW012] [preprocessing_scripts/ua_spikeinterface_curation.py] FINISHED: 12/15/2026 13:41:21
+[12/15/2026 13:41:21] [NRR_RW012] [preprocessing_scripts/segment_ua_sorted_units_by_condition.py] IN-PROGRESS
+[12/15/2026 13:41:26] [NRR_RW012] [preprocessing_scripts/segment_ua_sorted_units_by_condition.py] FINISHED: 12/15/2026 13:41:26
+
+================================================================================
+VELES RUN START: 12/15/2026 13:47:20
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/15/2026 13:47:20] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/15/2026 14:00:35] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/15/2026 14:00:35
+
+================================================================================
+VELES RUN START: 12/15/2026 14:12:11
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py --region cortical
+================================================================================
+[12/15/2026 14:12:11] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py --region cortical] IN-PROGRESS
+[12/15/2026 14:17:31] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py --region cortical] FINISHED: 12/15/2026 14:17:31
+
+================================================================================
+VELES RUN START: 12/15/2026 14:50:41
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both
+================================================================================
+[12/15/2026 14:50:41] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both] IN-PROGRESS
+[12/15/2026 15:03:35] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both] FINISHED: 12/15/2026 15:03:35
+
+================================================================================
+VELES RUN START: 12/15/2026 15:11:34
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 15:11:34] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 15:11:52] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] FINISHED: 12/15/2026 15:11:52
+
+================================================================================
+VELES RUN START: 12/15/2026 15:25:47
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False
+  - analysis_scripts/population_modeling.py
+================================================================================
+[12/15/2026 15:25:47] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 15:26:57] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] FINISHED: 12/15/2026 15:26:57
+[12/15/2026 15:26:57] [NRR_RW012] [analysis_scripts/population_modeling.py] IN-PROGRESS
+[12/15/2026 15:26:58] [NRR_RW012] [analysis_scripts/population_modeling.py] FINISHED: 12/15/2026 15:26:58
+
+================================================================================
+VELES RUN START: 12/15/2026 15:35:45
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 15:35:45] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 15:36:20] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] FINISHED: 12/15/2026 15:36:20
+
+================================================================================
+VELES RUN START: 12/15/2026 15:48:52
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 15:48:52] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 16:01:41] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] FINISHED: 12/15/2026 16:01:41
+
+================================================================================
+VELES RUN START: 12/15/2026 16:06:56
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 16:06:56] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --model True --comparison True --speeds False --units False] IN-PROGRESS
+
+================================================================================
+VELES RUN START: 12/15/2026 16:09:42
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 16:09:42] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 16:09:59] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] FINISHED: 12/15/2026 16:09:59
+
+================================================================================
+VELES RUN START: 12/15/2026 17:12:09
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False
+================================================================================
+[12/15/2026 17:12:09] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] IN-PROGRESS
+[12/15/2026 17:12:27] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] FINISHED: 12/15/2026 17:12:27

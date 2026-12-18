@@ -61,6 +61,7 @@ def _run_sort_ua(arrays: List[str]) -> None:
     _log(f"Running {SORT_UA_SCRIPT.name} for arrays={arrays}...")
     env = os.environ.copy()
     env["RCP_UA_ARRAYS"] = ",".join(arrays)
+    env["RCP_UA_NO_GUI"] = "1"
     subprocess.run(
         [sys.executable, str(SORT_UA_SCRIPT)],
         check=True,

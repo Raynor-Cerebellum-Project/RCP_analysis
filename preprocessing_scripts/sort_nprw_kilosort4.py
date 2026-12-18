@@ -154,8 +154,8 @@ MIN_SNR: float = 2.5               # Minimum SNR (signal-to-noise ratio)
 MAX_RP_CONTAMINATION: float = 0.3  # Maximum refractory period contamination (0.3 = 30%)
 
 
-def _log(msg: str) -> None:
-    print(f"[sort_nprw] {msg}", flush=True)
+def _log(msg: str, tag: str = "sort_nprw") -> None:
+    print(f"[{tag}] {msg}", flush=True)
 
 
 def blank_session(
@@ -338,6 +338,53 @@ def _sigui_cmd(analyzer_folder: Path, curation: bool = True) -> str:
     return cmd
 
 
+def _launch_sigui(analyzer_dir: Path, tag_lbl: str = "sort_nprw") -> int:
+    """Launch SpikeInterface GUI with curation enabled and custom layout, waiting until closed."""
+    args = [str(analyzer_dir), "--curation"]
+    if _SIGUI_LAYOUT_FILE.exists():
+        args.extend(["--layout-file", str(_SIGUI_LAYOUT_FILE)])
+
+    sigui_exe = shutil.which("sigui")
+    if sigui_exe:
+        cmd = [sigui_exe, *args]
+    else:
+        cmd = [
+            sys.executable,
+            "-c",
+            "import sys; from spikeinterface_gui.main import run_mainwindow_cli; "
+            "sys.argv = ['sigui'] + sys.argv[1:]; run_mainwindow_cli()",
+            *args,
+        ]
+
+    _log(f"Launching SpikeInterface GUI on: {analyzer_dir.name}", tag=tag_lbl)
+    if _SIGUI_LAYOUT_FILE.exists():
+        _log(f"Using layout: {_SIGUI_LAYOUT_FILE}", tag=tag_lbl)
+    _log("Tip: Make your edits, click 'Save in analyzer', then close the window.", tag=tag_lbl)
+    try:
+        proc = subprocess.run(cmd, check=False)
+        rc = int(proc.returncode)
+    except Exception as e:
+        _log(f"Could not launch sigui automatically: {e}", tag=tag_lbl)
+        return 1
+    if rc != 0:
+        _log(f"SpikeInterface GUI exited with code {rc}.", tag=tag_lbl)
+    return rc
+
+
+def _post_sigui_report(concat_ckpt: Path, tag_lbl: str = "sort_nprw", probe_subdir: str = "NPRW") -> None:
+    """Inspect curation_data.json after GUI closes and print next-step guidance."""
+    post_action, post_json, _ = resolve_pending_curation(concat_ckpt)
+    if post_action in ("apply_pre_slay", "apply_manual") and post_json is not None:
+        rerun_hint = "sort_ua_arrays.py" if probe_subdir != "NPRW" else "spikeinterface_curation.py"
+        seg_hint = "segment_ua_sorted_units_by_condition.py" if probe_subdir != "NPRW" else "segment_sorted_units_by_condition.py"
+        _log("=" * 70, tag=tag_lbl)
+        _log(f"Saved curation detected in: {post_json}", tag=tag_lbl)
+        _log(f"Rerun {rerun_hint} to apply changes and inspect updated units, or run {seg_hint}.", tag=tag_lbl)
+        _log("=" * 70, tag=tag_lbl)
+    else:
+        _log("GUI closed with no new saved curation edits.", tag=tag_lbl)
+
+
 def _ensure_sigui_extensions(analyzer: si.SortingAnalyzer) -> None:
     """Ensure SortingAnalyzer has full SpikeInterface GUI extensions (correlograms, amplitudes, PCA, QM)."""
     n_jobs = PARAMS.parallel_jobs if PARAMS and hasattr(PARAMS, "parallel_jobs") else 7
@@ -411,6 +458,7 @@ def prepare_for_manual_curation(
     apply_qm_filter: bool = APPLY_QM_FILTER,
     reset_applied: bool = False,
     launch_gui: bool = False,
+    probe_subdir: str = "NPRW",
 ) -> Path:
     """
     Step 1 of Manual Curation (SpikeInterface GUI workflow):
@@ -420,12 +468,13 @@ def prepare_for_manual_curation(
       3. Ensure SpikeInterface GUI extensions (principal_components, template_similarity, quality_metrics) exist.
       4. Print instructions (or optionally launch) `sigui "<analyzer_folder>" --curation`.
     """
-    _log("=" * 70)
+    tag_lbl = "sort_ua" if probe_subdir != "NPRW" else "sort_nprw"
+    _log("=" * 70, tag=tag_lbl)
     if apply_qm_filter:
-        _log("Step 1: Preparing Dataset for SpikeInterface GUI Curation (Quality Metric Filtering)")
+        _log("Step 1: Preparing Dataset for SpikeInterface GUI Curation (Quality Metric Filtering)", tag=tag_lbl)
     else:
-        _log("Step 1: Preparing Full Dataset for SpikeInterface GUI Curation (All Candidate Units)")
-    _log("=" * 70)
+        _log("Step 1: Preparing Full Dataset for SpikeInterface GUI Curation (All Candidate Units)", tag=tag_lbl)
+    _log("=" * 70, tag=tag_lbl)
 
     analyzer_folder = concat_ckpt / "analyzer_pre_slay"
     if not analyzer_folder.exists():
@@ -491,28 +540,22 @@ def prepare_for_manual_curation(
             elif stale.exists():
                 stale.unlink()
 
-    _log("=" * 70)
-    _log("SPIKEINTERFACE GUI CURATION READY!")
-    _log(f"Analyzer folder: {target_folder} ({len(analyzer_target.unit_ids)} units)")
-    _log("To launch SpikeInterface GUI (sigui) for manual curation, run in your terminal:")
-    _log(f"  {_sigui_cmd(target_folder, curation=True)}")
-    _log("In SpikeInterface GUI:")
-    _log("  - Use 'spikeamplitude' & 'ndscatter' (PCA) + 'correlogram' to split/inspect units.")
-    _log("  - Use 'merge' tab ('Calculate merges') or 'similarity' view to merge split units.")
-    _log("  - Label units: 'G' (good), 'M' (MUA), 'N' (noise), or delete junk ('Ctrl+D').")
-    _log("  - Click 'Save in analyzer' (or 'Export JSON') in the Curation panel when finished.")
-    _log("After saving in SpikeInterface GUI, re-run VELES.")
-    _log("=" * 70)
+    _log("=" * 70, tag=tag_lbl)
+    _log("SPIKEINTERFACE GUI CURATION READY!", tag=tag_lbl)
+    _log(f"Analyzer folder: {target_folder} ({len(analyzer_target.unit_ids)} units)", tag=tag_lbl)
+    _log("To launch SpikeInterface GUI (sigui) for manual curation, run in your terminal:", tag=tag_lbl)
+    _log(f"  {_sigui_cmd(target_folder, curation=True)}", tag=tag_lbl)
+    _log("In SpikeInterface GUI:", tag=tag_lbl)
+    _log("  - Use 'spikeamplitude' & 'ndscatter' (PCA) + 'correlogram' to split/inspect units.", tag=tag_lbl)
+    _log("  - Use 'merge' tab ('Calculate merges') or 'similarity' view to merge split units.", tag=tag_lbl)
+    _log("  - Label units: 'G' (good), 'M' (MUA), 'N' (noise), or delete junk ('Ctrl+D').", tag=tag_lbl)
+    _log("  - Click 'Save in analyzer' (or 'Export JSON') in the Curation panel when finished.", tag=tag_lbl)
+    _log("After saving in SpikeInterface GUI, re-run VELES.", tag=tag_lbl)
+    _log("=" * 70, tag=tag_lbl)
 
     if launch_gui:
-        _log("Launching SpikeInterface GUI (sigui)...")
-        try:
-            cmd_list = ["sigui", str(target_folder), "--curation"]
-            if _SIGUI_LAYOUT_FILE.exists():
-                cmd_list.extend(["--layout-file", str(_SIGUI_LAYOUT_FILE)])
-            subprocess.run(cmd_list, check=False)
-        except Exception as e:
-            _log(f"Could not launch sigui automatically: {e}")
+        _launch_sigui(target_folder, tag_lbl=tag_lbl)
+        _post_sigui_report(concat_ckpt, tag_lbl=tag_lbl, probe_subdir=probe_subdir)
 
     return target_folder
 
@@ -559,9 +602,10 @@ def apply_manual_curation(
       4. Save `sorting_curated` and `analyzer_manual` (with full GUI extensions) in `concat_ckpt`.
       5. Split continuous spike trains per session boundary into `by_session/<sess_name>/NPRW/spike_trains.npz` & `.mat`.
     """
-    _log("=" * 70)
-    _log("Step 2: Ingesting SpikeInterface GUI Curation into Pipeline Checkpoints...")
-    _log("=" * 70)
+    tag_lbl = "sort_ua" if probe_subdir != "NPRW" else "sort_nprw"
+    _log("=" * 70, tag=tag_lbl)
+    _log("Step 2: Ingesting SpikeInterface GUI Curation into Pipeline Checkpoints...", tag=tag_lbl)
+    _log("=" * 70, tag=tag_lbl)
 
     if curation_file is not None:
         curation_json = Path(curation_file)
@@ -809,13 +853,14 @@ def apply_manual_curation(
     except Exception as e:
         _log(f"Note writing .curation_applied.json: {e}")
 
-    _log("=" * 70)
-    _log("Manual Curation Ingestion Completed Successfully!")
+    next_seg_script = "segment_ua_sorted_units_by_condition.py" if probe_subdir != "NPRW" else "segment_sorted_units_by_condition.py"
+    _log("=" * 70, tag=tag_lbl)
+    _log("Manual Curation Ingestion Completed Successfully!", tag=tag_lbl)
     if (concat_ckpt / "analyzer_manual").exists():
-        _log("To inspect or refine your post-split/curated units in SpikeInterface GUI, run:")
-        _log(f"  {_sigui_cmd(concat_ckpt / 'analyzer_manual', curation=True)}")
-    _log("Next step: Enable segment_sorted_units_by_condition.py and plot_inta_reaching.py in VELES.")
-    _log("=" * 70)
+        _log("To inspect or refine your post-split/curated units in SpikeInterface GUI, run:", tag=tag_lbl)
+        _log(f"  {_sigui_cmd(concat_ckpt / 'analyzer_manual', curation=True)}", tag=tag_lbl)
+    _log(f"Next step: Enable {next_seg_script} and plot_units_reaching.py in VELES.", tag=tag_lbl)
+    _log("=" * 70, tag=tag_lbl)
     return curated_folder
 
 
@@ -915,6 +960,7 @@ def postprocess_sorting(
             apply_qm_filter=apply_qm_filter,
             reset_applied=True,
             launch_gui=launch_gui,
+            probe_subdir=probe_subdir,
         )
     elif mode == "apply":
         return apply_manual_curation(
@@ -935,10 +981,21 @@ def postprocess_sorting(
         )
         manual_analyzer_dir = concat_ckpt / "analyzer_manual"
 
+        tag_lbl = "sort_ua" if probe_subdir != "NPRW" else "sort_nprw"
+
+        def _maybe_open_manual_gui() -> None:
+            if not launch_gui:
+                return
+            if manual_analyzer_dir.exists():
+                _launch_sigui(manual_analyzer_dir, tag_lbl=tag_lbl)
+                _post_sigui_report(concat_ckpt, tag_lbl=tag_lbl, probe_subdir=probe_subdir)
+            else:
+                _log("analyzer_manual not found (e.g. 0 curated units retained); skipping GUI launch.", tag=tag_lbl)
+
         if action == "apply_manual" and cur_json is not None:
-            _log(f"Detected second-pass SpikeInterface curation in: {cur_json}")
-            _log("Applying iterative manual curation pass onto analyzer_manual...")
-            return apply_manual_curation(
+            _log(f"Detected second-pass SpikeInterface curation in: {cur_json}", tag=tag_lbl)
+            _log("Applying iterative manual curation pass onto analyzer_manual...", tag=tag_lbl)
+            res = apply_manual_curation(
                 concat_ckpt=concat_ckpt,
                 curation_file=cur_json,
                 spikesorting_root=spikesorting_root,
@@ -950,10 +1007,12 @@ def postprocess_sorting(
                 pre_slay_hash=pre_hash,
                 probe_subdir=probe_subdir,
             )
+            _maybe_open_manual_gui()
+            return res
         elif action == "apply_pre_slay" and cur_json is not None:
-            _log(f"Detected SpikeInterface GUI curation in: {cur_json}")
-            _log("Applying SpikeInterface curation to pipeline checkpoints...")
-            return apply_manual_curation(
+            _log(f"Detected SpikeInterface GUI curation in: {cur_json}", tag=tag_lbl)
+            _log("Applying SpikeInterface curation to pipeline checkpoints...", tag=tag_lbl)
+            res = apply_manual_curation(
                 concat_ckpt=concat_ckpt,
                 curation_file=cur_json,
                 spikesorting_root=spikesorting_root,
@@ -964,19 +1023,24 @@ def postprocess_sorting(
                 pre_slay_hash=pre_hash,
                 probe_subdir=probe_subdir,
             )
+            _maybe_open_manual_gui()
+            return res
         elif action == "up_to_date" and cur_json is not None:
-            _log(f"SpikeInterface curation already applied and up-to-date ({cur_json.name}).")
+            _log(f"SpikeInterface curation already applied and up-to-date ({cur_json.name}).", tag=tag_lbl)
             try:
                 an_manual = si.load_sorting_analyzer(manual_analyzer_dir)
                 _ensure_sigui_extensions(an_manual)
                 del an_manual
                 gc.collect()
             except Exception as e:
-                _log(f"Note checking analyzer_manual extensions: {e}")
-            _log(f"Inspect or refine curated units with: {_sigui_cmd(manual_analyzer_dir, curation=True)}")
+                _log(f"Note checking analyzer_manual extensions: {e}", tag=tag_lbl)
+            if launch_gui:
+                _maybe_open_manual_gui()
+            else:
+                _log(f"Inspect or refine curated units with: {_sigui_cmd(manual_analyzer_dir, curation=True)}", tag=tag_lbl)
             return concat_ckpt / "sorting_curated"
         else:
-            _log(f"No SpikeInterface GUI curation saved yet in {concat_ckpt}.")
+            _log(f"No SpikeInterface GUI curation saved yet in {concat_ckpt}.", tag=tag_lbl)
             return prepare_for_manual_curation(
                 concat_ckpt=concat_ckpt,
                 min_firing_rate=min_firing_rate,
@@ -985,6 +1049,7 @@ def postprocess_sorting(
                 apply_qm_filter=apply_qm_filter,
                 reset_applied=False,
                 launch_gui=launch_gui,
+                probe_subdir=probe_subdir,
             )
 
 

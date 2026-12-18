@@ -22,7 +22,7 @@ SESSIONS_TO_RUN_NIKE = [
     # "NRR_RW032",
     # "NRR_RW029",
     # "NRR_RW026",
-    "NRR_RW022",
+    # "NRR_RW022",
     # "NRR_RW019",
     # "NRR_RW018",
     # "NRR_RW017",
@@ -30,7 +30,7 @@ SESSIONS_TO_RUN_NIKE = [
     # "NRR_RW015",
     # "NRR_RW014",
     # "NRR_RW013",
-    # "NRR_RW012",
+    "NRR_RW012",
     # "NRR_RW011",
 ]
 
@@ -38,8 +38,8 @@ SESSIONS_TO_RUN_ADA = [
     "ANR_UA004",
 ]
 
-# PROCESS_ONLY = [3, 7, 8, 9, 10, 11, 12] # s12 - 1to40 pulse stim vs control
-PROCESS_ONLY = [11, 12, 14, 15, 16, 17, 18] # s22 - 1to40 pulse stim vs control
+PROCESS_ONLY = [3, 7, 8, 9, 10, 11, 12] # s12 - 1to40 pulse stim vs control
+# PROCESS_ONLY = [11, 12, 14, 15, 16, 17, 18] # s22 - 1to40 pulse stim vs control
 
 # PROCESS_ONLY = [4, 6, 7, 10, 11] # s11 - 400 Hz vs 130 Hz
 
@@ -104,12 +104,16 @@ SCRIPTS = [
     # spike sorting
     # "preprocessing_scripts/spikeinterface_curation.py",
     # "preprocessing_scripts/segment_sorted_units_by_condition.py",
-    # "analysis_scripts/plot_inta_reaching.py",
+    # "analysis_scripts/plot_units_reaching.py --region inta",
 
     # utah array spike sorting (M1i default; set RCP_UA_ARRAYS or --arrays for SMA/PMd/M1s)
-    "preprocessing_scripts/sort_ua_arrays.py",
+    # "preprocessing_scripts/sort_ua_arrays.py",
     # "preprocessing_scripts/ua_spikeinterface_curation.py",
     # "preprocessing_scripts/segment_ua_sorted_units_by_condition.py",
+    # "analysis_scripts/plot_units_reaching.py --region cortical",
+
+    # Optional plot toggles: --units True/False --speeds True/False --comparison True/False --kalman True/False --dPCA True/False
+    "analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False",
 
     # lfp
     # "preprocessing_scripts/analyze_lfp_bands.py",
@@ -558,8 +562,12 @@ def run_scripts(
         print(f"[VELES] Session context: RCP_MONKEY={active_monkey}, RCP_SESSION={session}, RCP_LOCATION={location}, RCP_PROCESS_ONLY={active_process_only}")
 
         # Run all scripts for this session
+        planned_script_rels = [s.split()[0] for s in SCRIPTS if str(s).strip()]
         for script in SCRIPTS:
-            script_path = scripts_folder / script
+            script_tokens = script.split()
+            script_rel = script_tokens[0]
+            script_args = script_tokens[1:]
+            script_path = scripts_folder / script_rel
 
             if not script_path.exists():
                 print(f"[VELES: ERROR] Script not found: {script_path}")
@@ -567,14 +575,14 @@ def run_scripts(
                 _log_veles_event(log_file, session, script, f"FAIL: {failed_at} (Script not found)")
                 break
 
-            status_column = SCRIPT_STATUS_COLUMNS.get(Path(script).name)
+            status_column = SCRIPT_STATUS_COLUMNS.get(Path(script_rel).name)
 
             # Check pipeline hierarchy dependencies before running
             dep_ok = check_and_confirm_dependencies(
-                script_name=script,
+                script_name=script_rel,
                 session=session,
                 data_root=data_root,
-                planned_batch_scripts=SCRIPTS,
+                planned_batch_scripts=planned_script_rels,
             )
             if not dep_ok:
                 print(f"[VELES] Dependency check not confirmed for {script}; skipping.")
@@ -591,11 +599,12 @@ def run_scripts(
                     value="IN-PROGRESS",
                 )
 
-            print(f"\n[VELES] Running {script_path}\n")
+            cmd_display = f"{script_path} {' '.join(script_args)}".strip()
+            print(f"\n[VELES] Running {cmd_display}\n")
 
             try:
                 subprocess.run(
-                    [sys.executable, str(script_path)],
+                    [sys.executable, str(script_path), *script_args],
                     check=True,
                     cwd=str(base_dir),
                     env=env,

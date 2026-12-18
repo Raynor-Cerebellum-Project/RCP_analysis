@@ -1,9 +1,9 @@
 """
-plot_inta_reaching.py
-=====================
+plot_units_reaching.py
+======================
 
-Characterization of Single-Unit Anterior Interposed Nucleus (IntA) Neural Responses
-During Normal Reaching (NPRW Intan Read-Write Probe in Monkey Nike)
+Characterization & Cross-Region Analysis of Sorted IntA (NPRW) and Cortical Utah Array Units
+During Reaching (Monkey Nike)
 
 All analyses and visualizations are centered on IR Beam Crossing (t = 0 ms),
 identically to stimulation delivery trials and the rest of the VELES pipeline.
@@ -91,6 +91,14 @@ except Exception:
         p3d = None
 
 try:
+    from analysis_scripts.population_modeling import run_population_modeling
+except Exception:
+    try:
+        from population_modeling import run_population_modeling
+    except Exception:
+        run_population_modeling = None
+
+try:
     import RCP_analysis.python.functions.config_loading as cfg
     from RCP_analysis.python.functions.config_loading import (
         PARAMS,
@@ -144,7 +152,7 @@ except Exception:
 # =============================================================================
 WIN_PLOT_MS   = (-500.0, 500.0)
 BIN_PSTH_MS   = 10.0   # Bin width in ms for PSTHs
-SIGMA_PSTH_MS = 25.0   # Gaussian kernel std in ms
+SIGMA_PSTH_MS = 20.0   # Gaussian kernel std in ms (aligned with config/params.yaml)
 
 # Pre-reach baseline / non-reaching window (excluding reach preparation, -800 to -650 ms)
 NON_REACH_WIN_MS = (-800.0, -650.0)
@@ -261,6 +269,7 @@ class IntAReachingDataset:
         blank_win_ms: Optional[Tuple[float, float]] = None,
         unit_waveforms: Optional[Dict[int, Dict[str, Any]]] = None,
         region_label: str = "IntA",
+        trial_keys: Optional[List[Tuple[int, str, float, int]]] = None,
     ):
         self.t_beh_ms = t_beh_ms
         self.kinematics = kinematics
@@ -278,6 +287,10 @@ class IntAReachingDataset:
         self.blank_win_ms = blank_win_ms
         self.unit_waveforms = unit_waveforms if unit_waveforms is not None else {}
         self.region_label = region_label
+        self.trial_keys = list(trial_keys) if trial_keys is not None else [
+            (self.br_indices[0] if self.br_indices else -1, str(self.target_labels[i]), float(i), 0)
+            for i in range(self.n_trials)
+        ]
 
     def get_br_condition_tag(self) -> str:
         """Return standardized condition tag for filenames and directories (e.g. 'BR_018', 'all_controls')."""
@@ -855,6 +868,8 @@ def load_precomputed_kinematic_landmarks(
     is_control: bool = False,
     out_base: Optional[Path] = None,
     sess_dir: Optional[Path] = None,
+    region_label: str = "IntA",
+    verbose: bool = True,
 ) -> Optional[Dict[str, Dict[str, float]]]:
     """
     Search for reach_endpoints_and_landmarks_summary.csv generated upstream by plot_3d_kinematics.py.
@@ -926,11 +941,12 @@ def load_precomputed_kinematic_landmarks(
                 landmarks_by_tgt[tgt] = lm_entry
 
         if landmarks_by_tgt:
-            print(f"[IntA Analysis] Loaded verified 3D kinematic milestones from {found_csv.name} (Prerequisite from plot_3d_kinematics.py)")
+            if verbose:
+                print(f"[{region_label} Analysis] Loaded verified 3D kinematic milestones from {found_csv.name} (Prerequisite from plot_3d_kinematics.py)")
             return landmarks_by_tgt
 
     except Exception as e:
-        print(f"[IntA Analysis] Warning: Could not parse {found_csv.name}: {e}")
+        print(f"[{region_label} Analysis] Warning: Could not parse {found_csv.name}: {e}")
 
     return None
 
@@ -1054,6 +1070,8 @@ def load_real_reaching_dataset(
     all_controls: bool = False,
     session: Optional[str] = None,
     sess_dir: Optional[Path] = None,
+    region_label: str = "IntA",
+    verbose: bool = True,
 ) -> Optional[IntAReachingDataset]:
     """
     Load reaching data aligned to IR beam crossing (t = 0 ms).
@@ -1160,7 +1178,7 @@ def load_real_reaching_dataset(
                     discovered_files.append(f)
 
     if not discovered_files:
-        print(f"[IntA Analysis] No candidate reach files found in {scan_roots} for target conditions: {target_brs}")
+        print(f"[{region_label} Analysis] No candidate reach files found in {scan_roots} for target conditions: {target_brs}")
         return None
 
     # Prefer PeriStim_sorted files if available
@@ -1168,8 +1186,9 @@ def load_real_reaching_dataset(
     use_presegmented = (len(sorted_files) > 0)
     files_to_load = sorted_files if use_presegmented else discovered_files
 
-    print(f"[IntA Analysis] Selected {len(files_to_load)} files for condition evaluation "
-          f"({'PeriStim_sorted true units' if use_presegmented else 'PeriStim checkpoints'}).")
+    if verbose:
+        print(f"[{region_label} Analysis] Selected {len(files_to_load)} files for condition evaluation "
+              f"({'PeriStim_sorted true units' if use_presegmented else 'PeriStim checkpoints'}).")
 
     # 4. Construct Descriptive Condition Label & Stimulation Parameters
     def _get_meta(m_dict: Dict[str, Any], *keys: str) -> Any:
@@ -1241,7 +1260,8 @@ def load_real_reaching_dataset(
             cond_label = f"Control Baseline Reaches [{br_str_list}]"
             cond_type = "control_reach"
 
-    print(f"[IntA Analysis] Condition: {cond_label}")
+    if verbose:
+        print(f"[{region_label} Analysis] Condition: {cond_label}")
 
     # 5. Load manual trial removal records
     manual_remove_csv = REPO_ROOT / "config" / "manual_trial_remove.csv"
@@ -1311,8 +1331,16 @@ def load_real_reaching_dataset(
     all_t_peak_speed: List[float] = []
     all_t_peak_decel: List[float] = []
     all_t_endpoint: List[float] = []
+    all_trial_keys: List[Tuple[int, str, float, int]] = []
+    _key_counts: Dict[Tuple[int, str, float], int] = {}
     unit_spikes_merged: Dict[int, List[np.ndarray]] = {}
     unit_ids_list: List[int] = []
+
+    def _register_trial_key(br_i: int, tgt_s: str, ev_ms_v: float) -> Tuple[int, str, float, int]:
+        base_k = (int(br_i), str(tgt_s).upper(), round(float(ev_ms_v), 2))
+        occ = _key_counts.get(base_k, 0)
+        _key_counts[base_k] = occ + 1
+        return (*base_k, occ)
     t_beh_ref: Optional[np.ndarray] = None
     sess_name_ref = ""
 
@@ -1386,11 +1414,14 @@ def load_real_reaching_dataset(
                 else:
                     xyz_file = np.full((n_tr_file, len(t_beh_ref), 3), np.nan, dtype=float)
 
+                ev_ms_file = np.asarray(data["event_ms"], float) if "event_ms" in data else np.arange(n_tr_file, dtype=float)
                 for tr_i in range(n_tr_file):
                     all_labels.append(target_str)
                     all_speeds.append(spd_file[tr_i:tr_i+1])
                     all_dists.append(norm_pos_file[tr_i:tr_i+1])
                     all_xyz.append(xyz_file[tr_i:tr_i+1])
+                    ev_val = float(ev_ms_file[tr_i]) if tr_i < len(ev_ms_file) else float(tr_i)
+                    all_trial_keys.append(_register_trial_key(br_num, target_str, ev_val))
 
                     # Landmark calculations per trial
                     s_tr = spd_file[tr_i]
@@ -1479,6 +1510,10 @@ def load_real_reaching_dataset(
             else:
                 target_str = "A" if "target_a" in str(f).lower() else ("B" if "target_b" in str(f).lower() else "A")
                 lbls = [target_str] * len(valid_trial_indices)
+
+            for tr_local, tr_orig in enumerate(valid_trial_indices):
+                ev_val = float(event_ms[tr_orig]) if tr_orig < len(event_ms) else float(tr_local)
+                all_trial_keys.append(_register_trial_key(br_num, lbls[tr_local], ev_val))
 
             all_speeds.append(spd_arr)
             all_dists.append(dst_arr)
@@ -1592,6 +1627,8 @@ def load_real_reaching_dataset(
         is_control=(cond_type == "control_reach" or not is_stim),
         out_base=out_base,
         sess_dir=sess_dir,
+        region_label=region_label,
+        verbose=verbose,
     )
     if pre_landmarks:
         for tgt, lm in pre_landmarks.items():
@@ -1599,8 +1636,9 @@ def load_real_reaching_dataset(
                 if "median_t_reach_start" not in lm and tgt in target_landmarks:
                     lm["median_t_reach_start"] = target_landmarks[tgt]["median_t_reach_start"]
                 target_landmarks[tgt] = lm
-                print(f"[IntA Analysis]   -> Applied verified 3D milestone for Target {tgt}: "
-                      f"Reach Endpoint = {lm['median_t_endpoint']:.1f} ms | Peak Speed = {lm['median_t_peak_speed']:.1f} ms")
+                if verbose:
+                    print(f"[{region_label} Analysis]   -> Applied verified 3D milestone for Target {tgt}: "
+                          f"Reach Endpoint = {lm['median_t_endpoint']:.1f} ms | Peak Speed = {lm['median_t_peak_speed']:.1f} ms")
 
     # Global median fallbacks (average across available target landmarks if present)
     if target_landmarks:
@@ -1636,19 +1674,35 @@ def load_real_reaching_dataset(
 
     n_A = int(np.sum(merged_labels == "A"))
     n_B = int(np.sum(merged_labels == "B"))
-    print(f"[IntA Analysis] Dataset Ready: {len(unit_ids_list)} IntA units across {len(merged_labels)} total reaches "
-          f"(Target A: {n_A}, Target B: {n_B}) | Condition: {cond_label}")
-    for tgt in ["A", "B"]:
-        if tgt in target_landmarks:
-            tl = target_landmarks[tgt]
-            print(f"[IntA Analysis]   * Target {tgt} Kinematic Milestones: Peak Accel = {tl['median_t_peak_accel']:.1f} ms | "
-                  f"Peak Speed = {tl['median_t_peak_speed']:.1f} ms | Peak Decel = {tl['median_t_peak_decel']:.1f} ms | "
-                  f"Reach Endpoint = {tl['median_t_endpoint']:.1f} ms")
+    if verbose:
+        print(f"[{region_label} Analysis] Dataset Ready: {len(unit_ids_list)} {region_label} units across {len(merged_labels)} total reaches "
+              f"(Target A: {n_A}, Target B: {n_B}) | Condition: {cond_label}")
+        for tgt in ["A", "B"]:
+            if tgt in target_landmarks:
+                tl = target_landmarks[tgt]
+                print(f"[{region_label} Analysis]   * Target {tgt} Kinematic Milestones: Peak Accel = {tl['median_t_peak_accel']:.1f} ms | "
+                      f"Peak Speed = {tl['median_t_peak_speed']:.1f} ms | Peak Decel = {tl['median_t_peak_decel']:.1f} ms | "
+                      f"Reach Endpoint = {tl['median_t_endpoint']:.1f} ms")
+    else:
+        print(f"[{region_label} Analysis] Loaded {cond_label}: {len(unit_ids_list)} {region_label} units, {len(merged_labels)} trials (A={n_A}, B={n_B})")
 
+    is_ua_cortical = (
+        str(region_label).strip().lower() != "inta"
+        or any("ua_sorted_peristim" in f.name.lower() for f in files_to_load)
+        or ("spikesorting_ua" in str(peri_dir).lower())
+    )
     if cond_type == "stim_reach" or is_stim:
-        blank_win_ms = (-20.0, max(stim_dur_ms, 0.0) + 20.0)
-        print(f"[IntA Analysis] Stimulation Condition: stim_dur={stim_dur_ms:.1f} ms | "
-              f"Blanking Window = [{blank_win_ms[0]:.1f}, {blank_win_ms[1]:.1f}] ms (fully greyed out)")
+        if is_ua_cortical:
+            # Utah cortical recordings use pulse-wise IPCA artifact removal rather than train-level blanking
+            blank_win_ms = None
+            if verbose:
+                print(f"[{region_label} Analysis] Stimulation Condition: stim_dur={stim_dur_ms:.1f} ms | "
+                      f"IPCA artifact-removed cortical data (no stim blanking or greyed-out window)")
+        else:
+            blank_win_ms = (-20.0, max(stim_dur_ms, 0.0) + 20.0)
+            if verbose:
+                print(f"[{region_label} Analysis] Stimulation Condition: stim_dur={stim_dur_ms:.1f} ms | "
+                      f"Blanking Window = [{blank_win_ms[0]:.1f}, {blank_win_ms[1]:.1f}] ms (fully greyed out)")
     else:
         blank_win_ms = None
 
@@ -1665,6 +1719,8 @@ def load_real_reaching_dataset(
         is_sorted=(sorting_obj is not None or use_presegmented),
         stim_dur_ms=stim_dur_ms,
         blank_win_ms=blank_win_ms,
+        region_label=region_label,
+        trial_keys=all_trial_keys,
     )
 
 
@@ -1732,7 +1788,8 @@ def _render_target_columns_4row(
 
         ax_pos.axvspan(t_start_tgt, t_end_tgt, color="mediumseagreen", alpha=0.08)
         ax_pos.axvline(t_start_tgt, color="gray", ls=":", lw=1.2, label=f"Reach Start ({t_start_tgt:.0f} ms)")
-        ax_pos.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)" if blank_win is None else "Stim Onset (t=0)")
+        is_stim_cond = (dataset.condition_type == "stim_reach" or dataset.stim_dur_ms > 0)
+        ax_pos.axvline(0, color="red", ls="--", lw=1.5, label="Stim Onset (t=0)" if is_stim_cond else "IR Cross (t=0)")
         ax_pos.axvline(t_acc_tgt, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({t_acc_tgt:.0f} ms)")
         ax_pos.axvline(t_spd_tgt, color="#7570b3", ls=":", lw=1.6, label=f"Peak Spd ({t_spd_tgt:.0f} ms)")
         ax_pos.axvline(t_dec_tgt, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({t_dec_tgt:.0f} ms)")
@@ -2324,7 +2381,7 @@ def plot_inta_population_firing_rate_heatmap(
     z_score: Optional[bool] = None,
     metric_mode: Optional[str] = None,
     bin_ms: float = 10.0,
-    sigma_ms: float = 25.0,
+    sigma_ms: float = SIGMA_PSTH_MS,
     df_stats: Optional[pd.DataFrame] = None,
     filter_batch: Optional[str] = None,
 ) -> None:
@@ -2650,7 +2707,8 @@ def plot_inta_population_firing_rate_heatmap(
         ax.axvspan(t_start, t_end, color="mediumseagreen", alpha=0.08)
         if show_labels:
             ax.axvline(t_start, color="gray", ls=":", lw=1.2, label=f"Reach Start ({t_start:.0f} ms)")
-            ax.axvline(0, color="red", ls="--", lw=1.5, label="IR Cross (t=0)" if blank_win is None else "Stim Onset (t=0)")
+            is_stim_cond = (dataset.condition_type == "stim_reach" or dataset.stim_dur_ms > 0)
+            ax.axvline(0, color="red", ls="--", lw=1.5, label="Stim Onset (t=0)" if is_stim_cond else "IR Cross (t=0)")
             ax.axvline(t_acc, color="#0072B2", ls=":", lw=1.5, label=f"Peak Accel ({t_acc:.0f} ms)")
             ax.axvline(t_spd, color="#7570b3", ls=":", lw=1.6, label=f"Peak Speed ({t_spd:.0f} ms)")
             ax.axvline(t_dec, color="#d95f02", ls=":", lw=1.5, label=f"Peak Decel ({t_dec:.0f} ms)")
@@ -3055,10 +3113,13 @@ def plot_inta_speed_comparison(
         squeeze=False,
     )
 
-    stim_palette = ["#1f77b4", "#d95f02", "#7570b3", "#e7298a", "#1b9e77", "#a6761d", "#666666"]
+    stim_palette = ["#0072B2", "#E69F00", "#56B4E9", "#CC79A7", "#D55E00", "#009E73"]
     if len(stim_datasets) > len(stim_palette):
         cmap_s = plt.get_cmap("viridis")
-        stim_colors = [cmap_s(i / max(len(stim_datasets) - 1, 1)) for i in range(len(stim_datasets))]
+        stim_colors = [
+            cmap_s(0.10 + 0.75 * (i / max(len(stim_datasets) - 1, 1)))
+            for i in range(len(stim_datasets))
+        ]
     else:
         stim_colors = stim_palette[:len(stim_datasets)]
 
@@ -3266,7 +3327,7 @@ def plot_inta_speed_comparison(
 
     stim_tags_str = ", ".join(ds.get_br_condition_tag() for ds in stim_datasets)
     fig.suptitle(
-        f"IntA Reaching Speed Comparison: Control [{ctrl_tag}] vs. Stim [{stim_tags_str}] | {ctrl_dataset.session_name or ctrl_dataset.monkey}\n"
+        f"Reaching Speed Comparison: Control [{ctrl_tag}] vs. Stim [{stim_tags_str}] | {ctrl_dataset.session_name or ctrl_dataset.monkey}\n"
         f"Top: 3D Tangential Speed (Mean ± SEM) | Bottom: Control − Stim Difference (Mean ± Propagated SEM)",
         fontsize=12.5,
         fontweight="bold",
@@ -3800,6 +3861,42 @@ def plot_inta_3d_path_population_overlay(
 
 # 8. MAIN PIPELINE & CLI
 # =============================================================================
+def _str_to_bool(val: Any) -> bool:
+    """Parse flexible CLI boolean values such as True/False, 1/0, yes/no."""
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "t", "yes", "y", "on"):
+        return True
+    if s in ("0", "false", "f", "no", "n", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Boolean value expected, got {val!r}.")
+
+
+def _resolve_units_arg(raw_units: Any) -> Tuple[bool, Optional[List[int]]]:
+    """
+    Resolve --units into (plot_units_flag, explicit_unit_ids).
+    Supports '--units False'/'True' as well as integer lists like '--units 0 1 12'.
+    """
+    if raw_units is None:
+        return True, None
+    if isinstance(raw_units, bool):
+        return raw_units, None
+    vals = list(raw_units)
+    if len(vals) == 0:
+        return True, None
+    if len(vals) == 1:
+        tok = str(vals[0]).strip().lower()
+        if tok in ("true", "t", "yes", "y", "on"):
+            return True, None
+        if tok in ("false", "f", "no", "n", "off"):
+            return False, None
+    try:
+        return True, [int(u) for u in vals]
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"Expected True/False or integer unit IDs for --units, got {vals!r}.") from e
+
+
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Single-Unit IntA Reaching Characterization (Monkey Nike, NPRW Probe)"
@@ -3813,8 +3910,28 @@ def parse_arguments() -> argparse.Namespace:
         help="Directory to save generated IntA figures and statistics (defaults to results/figures/sorted_IntA)."
     )
     parser.add_argument(
-        "--units", type=int, nargs="*", default=None,
-        help="Specific unit IDs to generate Figure 1 single-unit profile plots for."
+        "--units", nargs="*", default=None,
+        help="Unit profile & heatmap plotting toggle ('True'/'False') or specific integer unit IDs (default: True)."
+    )
+    parser.add_argument(
+        "--speeds", type=_str_to_bool, nargs="?", const=True, default=True,
+        help="Generate Control vs Stim speed comparison plots ('True'/'False', default: True)."
+    )
+    parser.add_argument(
+        "--model", type=_str_to_bool, nargs="?", const=True, default=True,
+        help="Master toggle for population modeling (Kalman + dPCA, default: True)."
+    )
+    parser.add_argument(
+        "--kalman", type=_str_to_bool, nargs="?", const=True, default=None,
+        help="Run Kalman Filter decoding ('True'/'False', defaults to --model)."
+    )
+    parser.add_argument(
+        "--dpca", "--dPCA", dest="dpca", type=_str_to_bool, nargs="?", const=True, default=None,
+        help="Run baseline-aligned dPCA ('True'/'False', defaults to --model)."
+    )
+    parser.add_argument(
+        "--comparison", type=_str_to_bool, nargs="?", const=True, default=True,
+        help="Generate cross-condition binned peak-time comparison plot ('True'/'False', default: True)."
     )
     parser.add_argument(
         "--br_idx", "--br-idx", dest="br_idx", type=int, nargs="*", default=None,
@@ -3837,7 +3954,277 @@ def parse_arguments() -> argparse.Namespace:
         "--ua_arrays", "--ua-arrays", dest="ua_arrays", type=str, nargs="*", default=None,
         help="Optional sorted Utah arrays to also plot (defaults to any present in PeriStim_sorted_UA)."
     )
+    parser.add_argument(
+        "--region", dest="region", type=str, choices=["both", "inta", "cortical"], default=None,
+        help="Neural region(s) to plot: 'inta' (NPRW), 'cortical' (Utah arrays), or 'both' (default)."
+    )
     return parser.parse_args()
+
+
+def plot_condition_peak_time_comparison(
+    datasets_by_br: Dict[int, IntAReachingDataset],
+    stats_by_br: Dict[int, pd.DataFrame],
+    out_path: Path,
+    region_label: str = "IntA",
+    min_peak_fr_hz: float = 2.0,
+    bin_ms: float = 40.0,
+) -> None:
+    """
+    Compare population neural modulation across conditions (X-axis = conditions, Control first)
+    using clear X-Y bar charts:
+      1) Mean ± SEM Non-Reach Baseline vs Reach/Stim Firing Rate (Hz)
+      2) Mean ± SEM Unit Peak Firing Latency (ms rel. t = 0) with individual units
+      3) % Units Facilitated vs Suppressed vs Unmodulated (Wilcoxon p < 0.05)
+    """
+    _ = bin_ms  # preserved for backward call compatibility
+    if len(datasets_by_br) < 2 or not stats_by_br:
+        return
+
+    valid_brs = [b for b in sorted(datasets_by_br.keys()) if b in stats_by_br and not stats_by_br[b].empty]
+    if len(valid_brs) < 2:
+        return
+
+    ctrl_brs = [
+        b for b in valid_brs
+        if datasets_by_br[b].condition_type == "control_reach"
+        or "control" in datasets_by_br[b].condition_label.lower()
+    ]
+    ref_br = ctrl_brs[0] if ctrl_brs else valid_brs[0]
+    ordered_brs = [ref_br] + [b for b in valid_brs if b != ref_br]
+
+    max_fr_by_uid: Dict[int, float] = {}
+    for b in ordered_brs:
+        for _, r in stats_by_br[b].iterrows():
+            uid = int(r["unit_id"])
+            pfr = float(r.get("peak_fr_hz", 0.0))
+            max_fr_by_uid[uid] = max(max_fr_by_uid.get(uid, 0.0), pfr)
+
+    active_uids = {u for u, mfr in max_fr_by_uid.items() if mfr >= min_peak_fr_hz}
+    if not active_uids:
+        active_uids = set(max_fr_by_uid.keys())
+    if not active_uids:
+        return
+
+    x_labels: List[str] = []
+    base_means, base_sems = [], []
+    reach_means, reach_sems = [], []
+    tpeak_means, tpeak_sems, tpeak_pts = [], [], []
+    frac_fac, frac_unmod, frac_sup = [], [], []
+    cnt_labels: List[Tuple[int, int, int]] = []
+
+    for b in ordered_brs:
+        ds_b = datasets_by_br[b]
+        df_b = stats_by_br[b]
+        sub = df_b[df_b["unit_id"].astype(int).isin(active_uids)].copy()
+        if sub.empty:
+            sub = df_b.copy()
+
+        b_vals = sub.get("mean_non_reach_hz", pd.Series(dtype=float)).dropna().to_numpy(dtype=float)
+        r_vals = sub.get("mean_reach_hz", pd.Series(dtype=float)).dropna().to_numpy(dtype=float)
+        tp_vals = sub.get("t_peak_ms", pd.Series(dtype=float)).dropna().to_numpy(dtype=float)
+
+        base_means.append(float(np.mean(b_vals)) if b_vals.size else 0.0)
+        base_sems.append(float(np.std(b_vals, ddof=1) / np.sqrt(b_vals.size)) if b_vals.size > 1 else 0.0)
+        reach_means.append(float(np.mean(r_vals)) if r_vals.size else 0.0)
+        reach_sems.append(float(np.std(r_vals, ddof=1) / np.sqrt(r_vals.size)) if r_vals.size > 1 else 0.0)
+        tpeak_means.append(float(np.mean(tp_vals)) if tp_vals.size else 0.0)
+        tpeak_sems.append(float(np.std(tp_vals, ddof=1) / np.sqrt(tp_vals.size)) if tp_vals.size > 1 else 0.0)
+        tpeak_pts.append(tp_vals)
+
+        cats = sub.get("category", pd.Series(["Unmodulated"] * len(sub))).astype(str)
+        n_tot = max(len(sub), 1)
+        n_f = int((cats == "Facilitated").sum())
+        n_s = int((cats == "Suppressed").sum())
+        n_u = max(len(sub) - n_f - n_s, 0)
+        frac_fac.append(100.0 * n_f / n_tot)
+        frac_sup.append(100.0 * n_s / n_tot)
+        frac_unmod.append(100.0 * n_u / n_tot)
+        cnt_labels.append((n_f, n_u, n_s))
+
+        lbl_short = ds_b.condition_label
+        if len(lbl_short) > 18:
+            lbl_short = lbl_short[:15] + "..."
+        x_labels.append(f"{ds_b.get_br_condition_tag()}\n{lbl_short}")
+
+    n_conds = len(ordered_brs)
+    xs = np.arange(n_conds, dtype=float)
+    fig, axes = plt.subplots(1, 3, figsize=(max(15.5, 2.1 * n_conds + 7.5), 5.2))
+    ax_fr, ax_tp, ax_cat = axes
+
+    # Panel 1: Non-Reach Baseline vs Reach/Stim Firing Rate (Mean ± SEM)
+    bw = 0.36
+    ax_fr.bar(xs - bw / 2, base_means, yerr=base_sems, capsize=3, width=bw, color="#9aa5b1", edgecolor="#222222", lw=0.7, label="Baseline [-800, -650 ms]")
+    ax_fr.bar(xs + bw / 2, reach_means, yerr=reach_sems, capsize=3, width=bw, color="#0072B2", edgecolor="#222222", lw=0.7, label="Reach / Stim Window")
+    ax_fr.set_xticks(xs)
+    ax_fr.set_xticklabels(x_labels, fontsize=8.5, fontweight="bold", rotation=15 if n_conds > 4 else 0)
+    ax_fr.set_ylabel("Firing Rate (Hz, Mean ± SEM)", fontsize=10.0, fontweight="bold")
+    ax_fr.set_title("1. Population Firing Rate by Condition", fontsize=11.0, fontweight="bold", pad=8)
+    ax_fr.legend(loc="upper left", frameon=False, fontsize=8.5)
+    _style_clean_axis(ax_fr)
+
+    # Panel 2: Mean Peak Latency rel. t = 0 ms
+    bar_cols = ["#2d3748" if b == ref_br else "#0072B2" for b in ordered_brs]
+    ax_tp.bar(xs, tpeak_means, yerr=tpeak_sems, capsize=3, width=0.56, color=bar_cols, alpha=0.78, edgecolor="#222222", lw=0.8)
+    rng = np.random.default_rng(42)
+    for xi, pts in enumerate(tpeak_pts):
+        if pts.size > 0:
+            jitter = rng.uniform(-0.14, 0.14, size=pts.size)
+            ax_tp.scatter(np.full_like(pts, xi) + jitter, pts, s=16, color="#1a202c", alpha=0.45, edgecolors="none", zorder=4)
+    ax_tp.axhline(0.0, color="#D55E00", ls="--", lw=1.4, alpha=0.85)
+    ax_tp.set_xticks(xs)
+    ax_tp.set_xticklabels(x_labels, fontsize=8.5, fontweight="bold", rotation=15 if n_conds > 4 else 0)
+    ax_tp.set_ylabel("Peak Firing Latency rel. t = 0 (ms)", fontsize=10.0, fontweight="bold")
+    ax_tp.set_title("2. Mean Peak Firing Time (Mean ± SEM + Units)", fontsize=11.0, fontweight="bold", pad=8)
+    _style_clean_axis(ax_tp)
+
+    # Panel 3: % Facilitated / Unmodulated / Suppressed Units (Okabe-Ito Blue vs Vermilion)
+    f_arr = np.asarray(frac_fac, dtype=float)
+    u_arr = np.asarray(frac_unmod, dtype=float)
+    s_arr = np.asarray(frac_sup, dtype=float)
+    ax_cat.bar(xs, f_arr, width=0.58, color="#0072B2", edgecolor="#222222", lw=0.7, label="Facilitated (p<0.05)")
+    ax_cat.bar(xs, u_arr, bottom=f_arr, width=0.58, color="#cbd5e0", edgecolor="#222222", lw=0.7, label="Unmodulated")
+    ax_cat.bar(xs, s_arr, bottom=f_arr + u_arr, width=0.58, color="#D55E00", edgecolor="#222222", lw=0.7, label="Suppressed (p<0.05)")
+    for xi, (nf, nu, ns) in enumerate(cnt_labels):
+        if f_arr[xi] >= 8.0:
+            ax_cat.text(xi, f_arr[xi] * 0.5, f"{nf}", ha="center", va="center", color="white", fontsize=8.5, fontweight="bold")
+        if u_arr[xi] >= 8.0:
+            ax_cat.text(xi, f_arr[xi] + u_arr[xi] * 0.5, f"{nu}", ha="center", va="center", color="#1a202c", fontsize=8.5, fontweight="bold")
+        if s_arr[xi] >= 8.0:
+            ax_cat.text(xi, f_arr[xi] + u_arr[xi] + s_arr[xi] * 0.5, f"{ns}", ha="center", va="center", color="white", fontsize=8.5, fontweight="bold")
+    ax_cat.set_ylim(0.0, 108.0)
+    ax_cat.set_xticks(xs)
+    ax_cat.set_xticklabels(x_labels, fontsize=8.5, fontweight="bold", rotation=15 if n_conds > 4 else 0)
+    ax_cat.set_ylabel("Units (% of Active Population)", fontsize=10.0, fontweight="bold")
+    ax_cat.set_title("3. Population Modulation Composition", fontsize=11.0, fontweight="bold", pad=8)
+    ax_cat.legend(loc="upper right", frameon=False, fontsize=8.0)
+    _style_clean_axis(ax_cat)
+
+    fig.suptitle(
+        f"{region_label} Cross-Condition Population Comparison (n = {len(active_uids)} active units)",
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.985,
+    )
+    fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.94])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  [saved] Cross-Condition Population Comparison Bar Plot -> {out_path.name}")
+
+
+def _smooth_1d_finite(arr: np.ndarray, dt_ms: float, sigma_ms: float = 20.0) -> np.ndarray:
+    """Apply normalized 1D Gaussian smoothing over finite samples without NaN smearing."""
+    arr_f = np.asarray(arr, dtype=float)
+    fin = np.isfinite(arr_f)
+    if np.sum(fin) < 3 or sigma_ms <= 0 or dt_ms <= 0:
+        return arr_f
+    k_half = max(1, int(np.ceil(3.0 * sigma_ms / dt_ms)))
+    kt = np.arange(-k_half, k_half + 1, dtype=float) * dt_ms
+    kern = np.exp(-0.5 * (kt / sigma_ms) ** 2)
+    kern /= np.sum(kern)
+    vals = np.where(fin, arr_f, 0.0)
+    wts = np.where(fin, 1.0, 0.0)
+    num = np.convolve(vals, kern, mode="same")
+    den = np.convolve(wts, kern, mode="same")
+    return np.where(den > 1e-6, num / np.maximum(den, 1e-6), np.nan)
+
+
+def _compute_smoothed_accel(spd_tr: np.ndarray, t_beh_ms: np.ndarray) -> np.ndarray:
+    """Compute tangential acceleration (cm/s^2) from lightly smoothed speed."""
+    if len(t_beh_ms) < 5 or not np.any(np.isfinite(spd_tr)):
+        return np.full(len(t_beh_ms), np.nan, dtype=float)
+    dt_ms = float(np.nanmedian(np.diff(t_beh_ms)))
+    dt_s = max(dt_ms / 1000.0, 1e-4)
+    spd_sm = _smooth_1d_finite(spd_tr, dt_ms=dt_ms, sigma_ms=20.0)
+    return np.gradient(spd_sm, dt_s)
+
+
+def _extract_region_trial_tensors(
+    datasets: Sequence[IntAReachingDataset],
+    t_bins: np.ndarray,
+    sigma_ms: float = SIGMA_PSTH_MS,
+) -> Tuple[List[Tuple[int, str, float, int]], Dict[Tuple[int, str, float, int], Dict[str, Any]]]:
+    """
+    Convert per-condition IntAReachingDataset objects into trial-keyed neural tensors (T, n_units)
+    and interpolated behavioral targets (position, speed, acceleration) plus condition metadata.
+    """
+    ordered_keys: List[Tuple[int, str, float, int]] = []
+    trial_map: Dict[Tuple[int, str, float, int], Dict[str, Any]] = {}
+    if not datasets:
+        return ordered_keys, trial_map
+
+    all_uids = sorted({int(u) for ds in datasets for u in ds.unit_ids})
+    if not all_uids:
+        return ordered_keys, trial_map
+
+    n_t = len(t_bins)
+    n_u = len(all_uids)
+    total_spikes_per_u = np.zeros(n_u, dtype=int)
+    raw_rows: List[Tuple[Tuple[int, str, float, int], np.ndarray, Dict[str, Any]]] = []
+
+    for ds in datasets:
+        tb = np.asarray(ds.t_beh_ms, dtype=float)
+        pos_all = ds.kinematics.get("norm_pos", ds.kinematics.get("dist"))
+        spd_all = ds.kinematics.get("speed")
+        if pos_all is None or spd_all is None or len(tb) < 2:
+            continue
+
+        is_ctrl_ds = (ds.condition_type == "control_reach") or ("control" in ds.condition_label.lower())
+        cond_br = int(ds.br_indices[0]) if ds.br_indices else -1
+        cond_tag = ds.get_br_condition_tag()
+
+        for tr_i in range(ds.n_trials):
+            t_key = ds.trial_keys[tr_i] if tr_i < len(ds.trial_keys) else (
+                cond_br, str(ds.target_labels[tr_i]), float(tr_i), 0
+            )
+            p_tr = np.asarray(pos_all[tr_i], dtype=float)
+            s_tr = np.asarray(spd_all[tr_i], dtype=float)
+            a_tr = _compute_smoothed_accel(s_tr, tb)
+
+            def _interp_fin(vec: np.ndarray) -> Optional[np.ndarray]:
+                fin = np.isfinite(vec) & np.isfinite(tb)
+                if np.sum(fin) < 2:
+                    return None
+                yv = np.interp(t_bins, tb[fin], vec[fin], left=np.nan, right=np.nan)
+                return yv if np.sum(np.isfinite(yv)) >= int(0.8 * n_t) else None
+
+            y_p = _interp_fin(p_tr)
+            y_s = _interp_fin(s_tr)
+            if y_p is None or y_s is None:
+                continue
+            y_a = _interp_fin(a_tr)
+            if y_a is None:
+                y_a = np.full(n_t, np.nan, dtype=float)
+
+            x_tr = np.zeros((n_t, n_u), dtype=float)
+            for u_idx, uid in enumerate(all_uids):
+                spks_list = ds.unit_spikes.get(uid, [])
+                if tr_i < len(spks_list):
+                    sp = np.asarray(spks_list[tr_i], dtype=float)
+                    total_spikes_per_u[u_idx] += int(np.sum((sp >= t_bins[0]) & (sp <= t_bins[-1])))
+                    x_tr[:, u_idx] = smooth_spike_train(sp, t_bins, sigma_ms=sigma_ms)
+
+            raw_rows.append((t_key, x_tr, {
+                "position": y_p,
+                "speed": y_s,
+                "acceleration": y_a,
+                "cond_br": cond_br,
+                "cond_tag": cond_tag,
+                "cond_label": ds.condition_label,
+                "is_control": is_ctrl_ds,
+            }))
+
+    keep_u = total_spikes_per_u >= 5
+    if not np.any(keep_u):
+        keep_u = np.ones(n_u, dtype=bool)
+
+    for t_key, x_tr, meta_row in raw_rows:
+        if t_key not in trial_map:
+            ordered_keys.append(t_key)
+        meta_row["X"] = x_tr[:, keep_u]
+        trial_map[t_key] = meta_row
+
+    return ordered_keys, trial_map
 
 
 def _run_reaching_analysis_pipeline(
@@ -3851,14 +4238,23 @@ def _run_reaching_analysis_pipeline(
     args: argparse.Namespace,
     region_label: str = "IntA",
     ctrl_fallback_peri_dir: Optional[Path] = None,
-) -> None:
-    """Execute full single/multi-condition reach modulation + heatmap + speed analysis for one sorted region."""
+    run_speed_comparison: bool = True,
+) -> Tuple[bool, List[IntAReachingDataset]]:
+    """Execute full single/multi-condition reach modulation + heatmap + speed analysis for one sorted region.
+    Returns (speed_plotted, loaded_datasets).
+    """
     out_root.mkdir(parents=True, exist_ok=True)
     heatmap_metric = args.heatmap_metric or HEATMAP_METRIC_MODE
+    plot_units, explicit_unit_ids = _resolve_units_arg(getattr(args, "units", None))
+    plot_speeds = bool(getattr(args, "speeds", True))
+    plot_comparison = bool(getattr(args, "comparison", True))
+    speed_plotted = False
+    loaded_datasets: List[IntAReachingDataset] = []
 
     # =========================================================================
     # CASE A: SINGLE CONDITION (OR DEFAULT ALL CONTROLS)
     # =========================================================================
+    need_stats = bool(plot_units or plot_comparison)
     if not eval_brs or len(eval_brs) <= 1:
         dataset = load_real_reaching_dataset(
             peri_dir=peri_dir,
@@ -3866,94 +4262,101 @@ def _run_reaching_analysis_pipeline(
             all_controls=args.all_controls,
             session=session,
             sess_dir=sess_dir,
+            region_label=region_label,
+            verbose=plot_units,
         )
 
         if dataset is None or len(dataset.unit_ids) == 0:
             print(f"\n[{region_label} Analysis] No reaching data available to process.")
             print(f"[{region_label} Analysis] Please verify checkpoints in {peri_dir}.")
-            return
+            return False, []
         dataset.region_label = region_label
+        loaded_datasets.append(dataset)
 
         br_tag = dataset.get_br_condition_tag()
-        print(f"\n[{region_label} Analysis] Active Condition Tag: {br_tag}")
-
         cond_dir = out_root / br_tag
-        cond_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Population Modulation Statistics
-        print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
-        df_stats = compute_inta_population_modulation_stats(dataset)
+        # 1. Population Modulation Statistics (only needed when plotting units)
+        if plot_units:
+            cond_dir.mkdir(parents=True, exist_ok=True)
+            print(f"\n[{region_label} Analysis] Active Condition Tag: {br_tag}")
+            print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
+            df_stats = compute_inta_population_modulation_stats(dataset)
 
-        csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
-        csv_path_root = out_root / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
-        df_stats.to_csv(csv_path_cond, index=False)
-        df_stats.to_csv(csv_path_root, index=False)
-        df_stats.to_csv(out_root / f"{region_label}_unit_modulation_stats.csv", index=False)
-        print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
+            csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
+            csv_path_root = out_root / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
+            df_stats.to_csv(csv_path_cond, index=False)
+            df_stats.to_csv(csv_path_root, index=False)
+            df_stats.to_csv(out_root / f"{region_label}_unit_modulation_stats.csv", index=False)
+            print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
 
-        phase_counts = df_stats["reach_phase"].value_counts()
-        n_tot = len(df_stats)
-        n_reach_mod = int(df_stats["is_reach_modulated"].sum())
-        n_non_reach = n_tot - n_reach_mod
-        med_ep_val = dataset.kinematics.get("median_t_endpoint", 350.0)
+            phase_counts = df_stats["reach_phase"].value_counts()
+            n_tot = len(df_stats)
+            n_reach_mod = int(df_stats["is_reach_modulated"].sum())
+            n_non_reach = n_tot - n_reach_mod
+            med_ep_val = dataset.kinematics.get("median_t_endpoint", 350.0)
 
-        print("---------------------------------------------------------------------------")
-        print(f"  Total {region_label} Units Analyzed: {n_tot}")
-        print(f"  Condition Evaluated: {dataset.condition_label} [{br_tag}]")
-        print(f"  Reach Period: [{REACH_START_MS:.1f}, {med_ep_val:.1f}] ms | Non-Reach Base: [{NON_REACH_WIN_MS[0]:.1f}, {NON_REACH_WIN_MS[1]:.1f}] ms")
-        print(f"  Modulation Index (MI) Split Threshold: > {REACH_MODULATION_THRESHOLD:.2f}")
-        print(f"  - Reach-Modulated Units (MI > 0.1):     {n_reach_mod:3d}/{n_tot} ({n_reach_mod/max(n_tot,1)*100:5.1f}%)")
-        print(f"  - Non-Reach-Modulated Units (MI <= 0.1): {n_non_reach:3d}/{n_tot} ({n_non_reach/max(n_tot,1)*100:5.1f}%)")
-        print("  Reaching Epoch Peaking Breakdown (relative to Peak Speed & Endpoint):")
-        for ph in ["Pre-Crossing", "Acceleration", "Deceleration / Pre-Endpoint", "Post-Touch / Endpoint"]:
-            cnt = phase_counts.get(ph, 0)
-            print(f"  - {ph:28s}: {cnt:3d} ({cnt/max(n_tot,1)*100:5.1f}%)")
-        dir_cnt = int(df_stats["is_directional"].sum())
-        print(f"  - Directionally Tuned (Target A vs B): {dir_cnt}/{n_tot} ({dir_cnt/max(n_tot,1)*100:.1f}%)")
-        print("---------------------------------------------------------------------------")
+            print("---------------------------------------------------------------------------")
+            print(f"  Total {region_label} Units Analyzed: {n_tot}")
+            print(f"  Condition Evaluated: {dataset.condition_label} [{br_tag}]")
+            print(f"  Reach Period: [{REACH_START_MS:.1f}, {med_ep_val:.1f}] ms | Non-Reach Base: [{NON_REACH_WIN_MS[0]:.1f}, {NON_REACH_WIN_MS[1]:.1f}] ms")
+            print(f"  Modulation Index (MI) Split Threshold: > {REACH_MODULATION_THRESHOLD:.2f}")
+            print(f"  - Reach-Modulated Units (MI > 0.1):     {n_reach_mod:3d}/{n_tot} ({n_reach_mod/max(n_tot,1)*100:5.1f}%)")
+            print(f"  - Non-Reach-Modulated Units (MI <= 0.1): {n_non_reach:3d}/{n_tot} ({n_non_reach/max(n_tot,1)*100:5.1f}%)")
+            print("  Reaching Epoch Peaking Breakdown (relative to Peak Speed & Endpoint):")
+            for ph in ["Pre-Crossing", "Acceleration", "Deceleration / Pre-Endpoint", "Post-Touch / Endpoint"]:
+                cnt = phase_counts.get(ph, 0)
+                print(f"  - {ph:28s}: {cnt:3d} ({cnt/max(n_tot,1)*100:5.1f}%)")
+            dir_cnt = int(df_stats["is_directional"].sum())
+            print(f"  - Directionally Tuned (Target A vs B): {dir_cnt}/{n_tot} ({dir_cnt/max(n_tot,1)*100:.1f}%)")
+            print("---------------------------------------------------------------------------")
+        else:
+            df_stats = pd.DataFrame()
+            print(f"[{region_label} Analysis] Skipping unit stats, profiles & heatmaps for [{br_tag}] (--units False).")
 
-        # 2. Single-Unit Profiles Split into Reach vs Non-Reach Batches
-        print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
-        single_dir = cond_dir / "single_unit_profiles"
-        batch_reach_dir = single_dir / "reach_modulated"
-        batch_non_reach_dir = single_dir / "non_reach_modulated"
-        batch_reach_dir.mkdir(parents=True, exist_ok=True)
-        batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
+        # 2 & 3. Single-Unit Profiles and Population Firing Rate Heatmaps
+        if plot_units:
+            print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
+            single_dir = cond_dir / "single_unit_profiles"
+            batch_reach_dir = single_dir / "reach_modulated"
+            batch_non_reach_dir = single_dir / "non_reach_modulated"
+            batch_reach_dir.mkdir(parents=True, exist_ok=True)
+            batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
 
-        units_to_plot = args.units if (args.units is not None and len(args.units) > 0) else dataset.unit_ids
-        if args.units is None:
-            active_uids = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
-            units_to_plot = active_uids if active_uids else dataset.unit_ids
+            if explicit_unit_ids is not None and len(explicit_unit_ids) > 0:
+                units_to_plot = explicit_unit_ids
+            else:
+                active_uids = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
+                units_to_plot = active_uids if active_uids else dataset.unit_ids
 
-        uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
-        ephys_extractor.populate_dataset(dataset, units_to_plot)
-        for uid in units_to_plot:
-            u_stat = uid_to_stats.get(uid, {})
-            is_reach = u_stat.get("is_reach_modulated", False)
-            dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
-            plot_inta_single_unit_profile(dataset, uid, dest_dir, br_tag=br_tag, unit_stats=u_stat)
+            uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
+            ephys_extractor.populate_dataset(dataset, units_to_plot)
+            for uid in units_to_plot:
+                u_stat = uid_to_stats.get(uid, {})
+                is_reach = u_stat.get("is_reach_modulated", False)
+                dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
+                plot_inta_single_unit_profile(dataset, uid, dest_dir, br_tag=br_tag, unit_stats=u_stat)
 
-        # 3. Population Firing Rate Heatmaps
-        print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
+            print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
 
-        if n_reach_mod > 0:
-            hm_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
-            plot_inta_population_firing_rate_heatmap(dataset, hm_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
-            try:
-                shutil.copy2(hm_reach_png, out_root / hm_reach_png.name)
-            except Exception:
-                pass
+            if n_reach_mod > 0:
+                hm_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
+                plot_inta_population_firing_rate_heatmap(dataset, hm_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
+                try:
+                    shutil.copy2(hm_reach_png, out_root / hm_reach_png.name)
+                except Exception:
+                    pass
 
-        if n_non_reach > 0:
-            hm_non_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
-            plot_inta_population_firing_rate_heatmap(dataset, hm_non_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
-            try:
-                shutil.copy2(hm_non_reach_png, out_root / hm_non_reach_png.name)
-            except Exception:
-                pass
+            if n_non_reach > 0:
+                hm_non_reach_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
+                plot_inta_population_firing_rate_heatmap(dataset, hm_non_reach_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
+                try:
+                    shutil.copy2(hm_non_reach_png, out_root / hm_non_reach_png.name)
+                except Exception:
+                    pass
 
         # 4. If single condition is a Stim condition, compare speed against baseline Control
-        if dataset.condition_type == "stim_reach":
+        if plot_speeds and run_speed_comparison and dataset.condition_type == "stim_reach":
             print(f"\n[{region_label} Analysis] Step 4: Generating Control vs Stim Speed Comparison for [{br_tag}]...")
             ctrl_ds = load_real_reaching_dataset(
                 peri_dir=peri_dir,
@@ -3961,6 +4364,8 @@ def _run_reaching_analysis_pipeline(
                 all_controls=True,
                 session=session,
                 sess_dir=sess_dir,
+                region_label=region_label,
+                verbose=False,
             )
             if (ctrl_ds is None or ctrl_ds.kinematics.get("speed") is None) and (region_label == "IntA" or ctrl_fallback_peri_dir is not None):
                 ctrl_ds = load_real_reaching_dataset(
@@ -3969,31 +4374,42 @@ def _run_reaching_analysis_pipeline(
                     all_controls=True,
                     session=session,
                     sess_dir=sess_dir,
+                    region_label=region_label,
+                    verbose=False,
                 )
             if ctrl_ds is not None and ctrl_ds.kinematics.get("speed") is not None:
+                cond_dir.mkdir(parents=True, exist_ok=True)
                 spd_comp_cond = cond_dir / f"figure_{region_label}_speed_comparison_{br_tag}_vs_control.png"
                 plot_inta_speed_comparison(ctrl_ds, [dataset], spd_comp_cond)
+                speed_plotted = True
                 try:
                     shutil.copy2(spd_comp_cond, out_root / spd_comp_cond.name)
                 except Exception:
                     pass
             else:
                 print(f"[{region_label} Analysis]   Note: No baseline control condition found for Control − Stim speed comparison.")
+        elif dataset.condition_type == "stim_reach" and not plot_speeds:
+            print(f"\n[{region_label} Analysis] Step 4: Skipping speed comparison (--speeds False).")
+        elif dataset.condition_type == "stim_reach" and not run_speed_comparison:
+            print(f"\n[{region_label} Analysis] Step 4: Skipping duplicate speed comparison (already generated in this run).")
 
     # =========================================================================
     # CASE B: MULTIPLE CONDITIONS (INDIVIDUAL CONDITION ANALYSES)
     # =========================================================================
     else:
-        print(f"\n[{region_label} Analysis] Multiple conditions detected in process_only: {eval_brs}")
-        print(f"[{region_label} Analysis] Running individual isolated analyses for EACH condition...")
+        print(f"\n[{region_label} Analysis] Loading {len(eval_brs)} conditions {eval_brs}...")
+        if not plot_units:
+            print(f"[{region_label} Analysis] Skipping per-condition unit stats/CSVs, profiles & heatmaps (--units False).")
 
         datasets_by_br: Dict[int, IntAReachingDataset] = {}
+        stats_by_br: Dict[int, pd.DataFrame] = {}
         cond_dirs_by_br: Dict[int, Path] = {}
 
         for b_idx in eval_brs:
-            print("\n" + "=" * 75)
-            print(f"[{region_label} Analysis] >>> Loading and analyzing Condition BR_{b_idx:03d} individually...")
-            print("=" * 75)
+            if plot_units:
+                print("\n" + "=" * 75)
+                print(f"[{region_label} Analysis] >>> Loading and analyzing Condition BR_{b_idx:03d} individually...")
+                print("=" * 75)
 
             ds_cond = load_real_reaching_dataset(
                 peri_dir=peri_dir,
@@ -4001,66 +4417,88 @@ def _run_reaching_analysis_pipeline(
                 all_controls=False,
                 session=session,
                 sess_dir=sess_dir,
+                region_label=region_label,
+                verbose=plot_units,
             )
 
             if ds_cond is None or len(ds_cond.unit_ids) == 0 or ds_cond.n_trials == 0:
                 print(f"[{region_label} Analysis] Skipping BR_{b_idx:03d}: no valid trials or units found.")
                 continue
             ds_cond.region_label = region_label
+            loaded_datasets.append(ds_cond)
 
             br_tag = ds_cond.get_br_condition_tag()
             cond_dir = out_root / br_tag
-            cond_dir.mkdir(parents=True, exist_ok=True)
             datasets_by_br[b_idx] = ds_cond
             cond_dirs_by_br[b_idx] = cond_dir
 
-            # 1. Condition Statistics
-            print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
-            df_stats = compute_inta_population_modulation_stats(ds_cond)
-            csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
-            df_stats.to_csv(csv_path_cond, index=False)
-            print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
+            # 1. Condition Statistics (compute only if plotting units OR cross-condition bar comparison)
+            if need_stats:
+                df_stats = compute_inta_population_modulation_stats(ds_cond)
+                stats_by_br[b_idx] = df_stats
+                if plot_units:
+                    cond_dir.mkdir(parents=True, exist_ok=True)
+                    print(f"\n[{region_label} Analysis] Step 1: Quantifying reach modulation fraction and statistics for [{br_tag}]...")
+                    csv_path_cond = cond_dir / f"{region_label}_unit_modulation_stats_{br_tag}.csv"
+                    df_stats.to_csv(csv_path_cond, index=False)
+                    print(f"  [saved] Statistics exported to: {csv_path_cond.name}")
+                    n_tot_c = len(df_stats)
+                    n_reach_c = int(df_stats["is_reach_modulated"].sum())
+                    n_non_c = n_tot_c - n_reach_c
+                    print(f"  [{br_tag}] Reach-Modulated Units (MI > 0.1): {n_reach_c}/{n_tot_c} | Non-Reach: {n_non_c}/{n_tot_c}")
+            else:
+                df_stats = pd.DataFrame()
 
-            n_tot_c = len(df_stats)
-            n_reach_c = int(df_stats["is_reach_modulated"].sum())
-            n_non_c = n_tot_c - n_reach_c
-            print(f"  [{br_tag}] Reach-Modulated Units (MI > 0.1): {n_reach_c}/{n_tot_c} | Non-Reach: {n_non_c}/{n_tot_c}")
+            # 2 & 3. Condition Single-Unit Profiles and Heatmaps
+            if plot_units:
+                active_in_cond = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
+                n_reach_c = int(df_stats["is_reach_modulated"].sum())
+                n_non_c = len(df_stats) - n_reach_c
+                print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
+                single_dir = cond_dir / "single_unit_profiles"
+                batch_reach_dir = single_dir / "reach_modulated"
+                batch_non_reach_dir = single_dir / "non_reach_modulated"
+                batch_reach_dir.mkdir(parents=True, exist_ok=True)
+                batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
 
-            active_in_cond = df_stats[df_stats["peak_fr_hz"] >= 2.0]["unit_id"].tolist()
+                if explicit_unit_ids is not None and len(explicit_unit_ids) > 0:
+                    units_to_plot = explicit_unit_ids
+                else:
+                    units_to_plot = active_in_cond if active_in_cond else ds_cond.unit_ids
 
-            # 2. Condition Single-Unit Profiles Split into Batches
-            print(f"\n[{region_label} Analysis] Step 2: Generating single-unit profiles for [{br_tag}] (split into Reach vs Non-Reach batches)...")
-            single_dir = cond_dir / "single_unit_profiles"
-            batch_reach_dir = single_dir / "reach_modulated"
-            batch_non_reach_dir = single_dir / "non_reach_modulated"
-            batch_reach_dir.mkdir(parents=True, exist_ok=True)
-            batch_non_reach_dir.mkdir(parents=True, exist_ok=True)
+                uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
+                ephys_extractor.populate_dataset(ds_cond, units_to_plot)
+                for uid in units_to_plot:
+                    u_stat = uid_to_stats.get(uid, {})
+                    is_reach = u_stat.get("is_reach_modulated", False)
+                    dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
+                    plot_inta_single_unit_profile(dataset=ds_cond, uid=uid, out_dir=dest_dir, br_tag=br_tag, unit_stats=u_stat)
 
-            units_to_plot = args.units if (args.units is not None and len(args.units) > 0) else ds_cond.unit_ids
-            if args.units is None:
-                units_to_plot = active_in_cond if active_in_cond else ds_cond.unit_ids
+                print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
 
-            uid_to_stats = {int(r["unit_id"]): r.to_dict() for _, r in df_stats.iterrows()}
-            ephys_extractor.populate_dataset(ds_cond, units_to_plot)
-            for uid in units_to_plot:
-                u_stat = uid_to_stats.get(uid, {})
-                is_reach = u_stat.get("is_reach_modulated", False)
-                dest_dir = batch_reach_dir if is_reach else batch_non_reach_dir
-                plot_inta_single_unit_profile(ds_cond, uid, dest_dir, br_tag=br_tag, unit_stats=u_stat)
+                if n_reach_c > 0:
+                    hm_r_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
+                    plot_inta_population_firing_rate_heatmap(ds_cond, hm_r_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
 
-            # 3. Condition Heatmaps
-            print(f"\n[{region_label} Analysis] Step 3: Generating separate population heatmaps (with FR overlaid on kinematics) for [{br_tag}] (mode={heatmap_metric})...")
+                if n_non_c > 0:
+                    hm_nr_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
+                    plot_inta_population_firing_rate_heatmap(ds_cond, hm_nr_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
 
-            if n_reach_c > 0:
-                hm_r_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_reach_modulated_{br_tag}.png"
-                plot_inta_population_firing_rate_heatmap(ds_cond, hm_r_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="reach_modulated")
+        # 4. Cross-Condition Peak Time Comparison across shared sorted units
+        if plot_comparison and len(datasets_by_br) >= 2 and stats_by_br:
+            print(f"\n[{region_label} Analysis] Generating Cross-Condition Population Comparison Bar Plot...")
+            pk_cmp_png = out_root / f"figure_{region_label}_peak_time_comparison_{cond_tag}.png"
+            plot_condition_peak_time_comparison(
+                datasets_by_br=datasets_by_br,
+                stats_by_br=stats_by_br,
+                out_path=pk_cmp_png,
+                region_label=region_label,
+            )
+        elif not plot_comparison and len(datasets_by_br) >= 2:
+            print(f"[{region_label} Analysis] Skipping cross-condition comparison (--comparison False).")
 
-            if n_non_c > 0:
-                hm_nr_png = cond_dir / f"figure_{region_label}_population_firing_rate_heatmap_non_reach_modulated_{br_tag}.png"
-                plot_inta_population_firing_rate_heatmap(ds_cond, hm_nr_png, metric_mode=heatmap_metric, df_stats=df_stats, filter_batch="non_reach_modulated")
-
-        # 4. Cross-Condition Speed Comparison
-        if datasets_by_br:
+        # 5. Cross-Condition Speed Comparison (generated once per run)
+        if plot_speeds and run_speed_comparison and datasets_by_br:
             ctrl_candidates = [
                 ds for _, ds in datasets_by_br.items()
                 if ds.condition_type == "control_reach" or "control" in ds.condition_label.lower()
@@ -4078,6 +4516,8 @@ def _run_reaching_analysis_pipeline(
                     all_controls=True,
                     session=session,
                     sess_dir=sess_dir,
+                    region_label=region_label,
+                    verbose=False,
                 )
                 if (ctrl_ds_ref is None or ctrl_ds_ref.kinematics.get("speed") is None) and (region_label == "IntA" or ctrl_fallback_peri_dir is not None):
                     ctrl_ds_ref = load_real_reaching_dataset(
@@ -4086,6 +4526,8 @@ def _run_reaching_analysis_pipeline(
                         all_controls=True,
                         session=session,
                         sess_dir=sess_dir,
+                        region_label=region_label,
+                        verbose=False,
                     )
 
             if ctrl_ds_ref is not None and stim_candidates:
@@ -4093,12 +4535,20 @@ def _run_reaching_analysis_pipeline(
                 all_stim_ds = [ds for _, ds in stim_candidates]
                 comp_png_all = out_root / f"figure_{region_label}_speed_comparison_{cond_tag}.png"
                 plot_inta_speed_comparison(ctrl_ds_ref, all_stim_ds, comp_png_all)
+                speed_plotted = True
 
                 ctrl_tag_ref = ctrl_ds_ref.get_br_condition_tag()
                 for b_i, s_ds in stim_candidates:
                     s_tag = s_ds.get_br_condition_tag()
+                    cond_dirs_by_br[b_i].mkdir(parents=True, exist_ok=True)
                     pair_png = cond_dirs_by_br[b_i] / f"figure_{region_label}_speed_comparison_{s_tag}_vs_{ctrl_tag_ref}.png"
                     plot_inta_speed_comparison(ctrl_ds_ref, [s_ds], pair_png)
+        elif datasets_by_br and not plot_speeds:
+            print(f"[{region_label} Analysis] Skipping speed comparison (--speeds False).")
+        elif datasets_by_br and not run_speed_comparison:
+            print(f"[{region_label} Analysis] Skipping duplicate speed comparison (already generated in this run).")
+
+    return speed_plotted, loaded_datasets
 
 
 def main():
@@ -4115,61 +4565,77 @@ def main():
         except Exception:
             eval_brs = []
 
+    region_mode = (args.region or os.environ.get("RCP_REACHING_TARGET") or "both").strip().lower()
+    if region_mode not in ("both", "inta", "cortical"):
+        raise ValueError(f"Invalid --region / RCP_REACHING_TARGET {region_mode!r}; expected 'inta', 'cortical', or 'both'.")
+    run_inta = region_mode in ("both", "inta")
+    run_cortical = region_mode in ("both", "cortical")
+    print(f"[Reaching Analysis] Target scope: region={region_mode} (IntA={run_inta}, Cortical UA={run_cortical})")
+
     cond_tag = f"cond_{'_'.join(str(c) for c in eval_brs)}" if eval_brs else "all"
+    speed_done = False
+    generated_dirs: List[Path] = []
+    inta_datasets_loaded: List[IntAReachingDataset] = []
+    ua_datasets_by_array: Dict[str, List[IntAReachingDataset]] = {}
 
     # 1. Run IntA (NPRW) Analysis
-    peri_dir = args.data_dir
-    if peri_dir is None and sess_dir is not None:
-        spk_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting"
-        if cond_tag != "all" and (spk_sort_root / f"PeriStim_sorted_{cond_tag}").exists():
-            peri_dir = spk_sort_root / f"PeriStim_sorted_{cond_tag}"
-            print(f"[IntA Analysis] Using condition-scoped PeriStim directory: {peri_dir.name}")
-        elif (spk_sort_root / "PeriStim_sorted").exists():
-            peri_dir = spk_sort_root / "PeriStim_sorted"
-        elif (sess_dir / "results" / "checkpoints" / "PeriStim").exists():
-            peri_dir = sess_dir / "results" / "checkpoints" / "PeriStim"
+    if run_inta:
+        peri_dir = args.data_dir
+        if peri_dir is None and sess_dir is not None:
+            spk_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting"
+            if cond_tag != "all" and (spk_sort_root / f"PeriStim_sorted_{cond_tag}").exists():
+                peri_dir = spk_sort_root / f"PeriStim_sorted_{cond_tag}"
+                print(f"[IntA Analysis] Using condition-scoped PeriStim directory: {peri_dir.name}")
+            elif (spk_sort_root / "PeriStim_sorted").exists():
+                peri_dir = spk_sort_root / "PeriStim_sorted"
+            elif (sess_dir / "results" / "checkpoints" / "PeriStim").exists():
+                peri_dir = sess_dir / "results" / "checkpoints" / "PeriStim"
 
-    if args.out_dir is not None:
-        out_root = Path(args.out_dir)
-    elif sess_dir and (sess_dir / "results").exists():
-        out_root = sess_dir / "results" / "figures" / "sorted_IntA"
-    elif OUT_BASE is not None:
-        out_root = OUT_BASE / "figures" / "sorted_IntA"
-    else:
-        out_root = REPO_ROOT / "results" / "figures" / "sorted_IntA"
+        if args.out_dir is not None:
+            out_root = Path(args.out_dir)
+        elif sess_dir and (sess_dir / "results").exists():
+            out_root = sess_dir / "results" / "figures" / "sorted_IntA"
+        elif OUT_BASE is not None:
+            out_root = OUT_BASE / "figures" / "sorted_IntA"
+        else:
+            out_root = REPO_ROOT / "results" / "figures" / "sorted_IntA"
 
-    if cond_tag != "all" and args.out_dir is None:
-        out_root = out_root / cond_tag
+        if cond_tag != "all" and args.out_dir is None:
+            out_root = out_root / cond_tag
 
-    ephys_extractor = UnitEphysExtractor(sess_dir=sess_dir, cond_tag=cond_tag)
-    _run_reaching_analysis_pipeline(
-        session=session,
-        sess_dir=sess_dir,
-        eval_brs=eval_brs,
-        cond_tag=cond_tag,
-        peri_dir=peri_dir,
-        out_root=out_root,
-        ephys_extractor=ephys_extractor,
-        args=args,
-        region_label="IntA",
-    )
+        ephys_extractor = UnitEphysExtractor(sess_dir=sess_dir, cond_tag=cond_tag)
+        did_speed, ds_inta_list = _run_reaching_analysis_pipeline(
+            session=session,
+            sess_dir=sess_dir,
+            eval_brs=eval_brs,
+            cond_tag=cond_tag,
+            peri_dir=peri_dir,
+            out_root=out_root,
+            ephys_extractor=ephys_extractor,
+            args=args,
+            region_label="IntA",
+            run_speed_comparison=not speed_done,
+        )
+        speed_done = speed_done or did_speed
+        inta_datasets_loaded.extend(ds_inta_list)
+        generated_dirs.append(out_root)
 
-    for old_name in [
-        "figure_all_units_gallery.png",
-        "figure2_IntA_peak_firing_time_diagram.png",
-        "figure3_IntA_kinematic_encoding_summary.png",
-        "figure4_IntA_population_patterns_and_dynamics.png",
-    ]:
-        old_f = out_root / old_name
-        if old_f.exists():
-            try:
-                old_f.unlink()
-                print(f"  [removed] {old_name}")
-            except Exception:
-                pass
+        for old_name in [
+            "figure_all_units_gallery.png",
+            "figure2_IntA_peak_firing_time_diagram.png",
+            "figure3_IntA_kinematic_encoding_summary.png",
+            "figure4_IntA_population_patterns_and_dynamics.png",
+        ]:
+            old_f = out_root / old_name
+            if old_f.exists():
+                try:
+                    old_f.unlink()
+                    print(f"  [removed] {old_name}")
+                except Exception:
+                    pass
 
-    # 2. Run Sorted Utah Array (UA) Analysis automatically if PeriStim_sorted_UA checkpoints exist
-    if args.data_dir is None and sess_dir is not None:
+    # 2. Run Sorted Utah Array (Cortical UA) Analysis
+    if run_cortical and args.data_dir is None and sess_dir is not None:
         ua_sort_root = sess_dir / "results" / "checkpoints" / "spikesorting_ua"
         if ua_sort_root.exists():
             ua_peri_base = None
@@ -4209,7 +4675,7 @@ def main():
                     )
                     ua_fallback_dir = (ua_peri_all_base / arr_name) if (ua_peri_all_base and (ua_peri_all_base / arr_name).exists()) else None
                     print(f"\n[{arr_name} Analysis] Detected sorted UA checkpoints -> {arr_dir}")
-                    _run_reaching_analysis_pipeline(
+                    did_speed, ds_ua_list = _run_reaching_analysis_pipeline(
                         session=session,
                         sess_dir=sess_dir,
                         eval_brs=eval_brs,
@@ -4220,11 +4686,41 @@ def main():
                         args=args,
                         region_label=arr_name,
                         ctrl_fallback_peri_dir=ua_fallback_dir,
+                        run_speed_comparison=not speed_done,
                     )
+                    speed_done = speed_done or did_speed
+                    if ds_ua_list:
+                        ua_datasets_by_array[arr_name] = ds_ua_list
+                    generated_dirs.append(ua_out_root)
+            elif region_mode == "cortical":
+                print(f"[Cortical Analysis] No PeriStim_sorted_UA directory found under {ua_sort_root}.")
+        elif region_mode == "cortical":
+            print(f"[Cortical Analysis] Utah array spikesorting directory not found: {ua_sort_root}")
+
+    # 3. Population Modeling (Kalman Filter Decoding & Baseline-Aligned dPCA)
+    model_default = bool(getattr(args, "model", True))
+    run_kalman = model_default if getattr(args, "kalman", None) is None else bool(args.kalman)
+    run_dpca = model_default if getattr(args, "dpca", None) is None else bool(args.dpca)
+    if (run_kalman or run_dpca) and (inta_datasets_loaded or ua_datasets_by_array):
+        if run_population_modeling is not None:
+            run_population_modeling(
+                inta_datasets=inta_datasets_loaded,
+                ua_datasets_by_array=ua_datasets_by_array,
+                out_dirs=generated_dirs,
+                extract_tensors_fn=_extract_region_trial_tensors,
+                smooth_fn=smooth_spike_train,
+                cond_tag=cond_tag,
+                session_label=session or "",
+                run_kalman=run_kalman,
+                run_dpca=run_dpca,
+            )
+    elif not (run_kalman or run_dpca):
+        print("[Population Modeling] Skipping Kalman and dPCA (--kalman False / --dPCA False).")
 
     print("\n" + "=" * 80)
     print(" REACHING ANALYSIS COMPLETED SUCCESSFULLY!")
-    print(f" View IntA figures in: {out_root}")
+    for gd in generated_dirs:
+        print(f" View figures in: {gd}")
     print("=" * 80)
 
 

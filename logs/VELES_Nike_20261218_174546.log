@@ -1,0 +1,10 @@
+================================================================================
+VELES RUN START: 12/18/2026 17:45:46
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False
+================================================================================
+[12/18/2026 17:45:47] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] IN-PROGRESS
+[12/18/2026 17:46:16] [NRR_RW012] [analysis_scripts/plot_units_reaching.py --region both --kalman False --dPCA True --comparison True --speeds False --units False] FINISHED: 12/18/2026 17:46:16

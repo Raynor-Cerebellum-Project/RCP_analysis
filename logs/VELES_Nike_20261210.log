@@ -1,0 +1,75 @@
+================================================================================
+VELES RUN START: 12/10/2026 13:44:23
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - preprocessing_scripts/spikeinterface_curation.py
+  - preprocessing_scripts/segment_sorted_units_by_condition.py
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 13:44:23] [NRR_RW012] [preprocessing_scripts/spikeinterface_curation.py] IN-PROGRESS
+[12/10/2026 13:53:40] [NRR_RW012] [preprocessing_scripts/spikeinterface_curation.py] FINISHED: 12/10/2026 13:53:40
+[12/10/2026 13:53:40] [NRR_RW012] [preprocessing_scripts/segment_sorted_units_by_condition.py] IN-PROGRESS
+[12/10/2026 13:53:49] [NRR_RW012] [preprocessing_scripts/segment_sorted_units_by_condition.py] FINISHED: 12/10/2026 13:53:49
+[12/10/2026 13:53:49] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/10/2026 14:17:22] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/10/2026 14:17:22
+
+================================================================================
+VELES RUN START: 12/10/2026 13:44:43
+Monkey: Nike
+Sessions to run: ['NRR_RW022']
+Process only: [11, 12, 14, 15, 16, 17, 18]
+Scripts:
+  - preprocessing_scripts/spikeinterface_curation.py
+================================================================================
+[12/10/2026 13:44:43] [NRR_RW022] [preprocessing_scripts/spikeinterface_curation.py] IN-PROGRESS
+[12/10/2026 15:39:03] [NRR_RW022] [preprocessing_scripts/spikeinterface_curation.py] FINISHED: 12/10/2026 15:39:03
+
+================================================================================
+VELES RUN START: 12/10/2026 14:44:10
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 14:44:10] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+
+================================================================================
+VELES RUN START: 12/10/2026 14:50:31
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 14:50:31] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+
+================================================================================
+VELES RUN START: 12/10/2026 15:09:57
+Monkey: Nike
+Sessions to run: ['NRR_RW012']
+Process only: [3, 7, 8, 9, 10, 11, 12]
+Scripts:
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 15:09:57] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/10/2026 15:17:30] [NRR_RW012] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/10/2026 15:17:30
+
+================================================================================
+VELES RUN START: 12/10/2026 15:39:17
+Monkey: Nike
+Sessions to run: ['NRR_RW022']
+Process only: [11, 12, 14, 15, 16, 17, 18]
+Scripts:
+  - preprocessing_scripts/spikeinterface_curation.py
+  - preprocessing_scripts/segment_sorted_units_by_condition.py
+  - analysis_scripts/plot_inta_reaching.py
+================================================================================
+[12/10/2026 15:39:17] [NRR_RW022] [preprocessing_scripts/spikeinterface_curation.py] IN-PROGRESS
+[12/10/2026 15:49:35] [NRR_RW022] [preprocessing_scripts/spikeinterface_curation.py] FINISHED: 12/10/2026 15:49:35
+[12/10/2026 15:49:35] [NRR_RW022] [preprocessing_scripts/segment_sorted_units_by_condition.py] IN-PROGRESS
+[12/10/2026 15:49:43] [NRR_RW022] [preprocessing_scripts/segment_sorted_units_by_condition.py] FINISHED: 12/10/2026 15:49:43
+[12/10/2026 15:49:43] [NRR_RW022] [analysis_scripts/plot_inta_reaching.py] IN-PROGRESS
+[12/10/2026 15:58:37] [NRR_RW022] [analysis_scripts/plot_inta_reaching.py] FINISHED: 12/10/2026 15:58:37

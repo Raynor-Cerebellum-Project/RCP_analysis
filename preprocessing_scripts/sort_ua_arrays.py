@@ -2,7 +2,7 @@
 sort_ua_arrays.py
 =================
 
-Per-Array Utah Array (Blackrock .ns6) Spike Sorting Pipeline using SpyKING Circus 2
+Per-Array Utah Array (Blackrock .ns6) Spike Sorting Pipeline using Tridesclous 2
 and Iterative SpikeInterface GUI (`sigui`) Manual Curation.
 
 Key Design & Equivalence Guarantees:
@@ -14,15 +14,17 @@ Key Design & Equivalence Guarantees:
        (`channel_lags_portA/B.csv`), region-wise IPCA (rank=10), and 300 Hz high-pass filter.
   2. Proper Per-Array & Per-Port Geometry (400 um Utah Grid):
      - Reads `config/electrode_port_mapping_<Monkey>.csv` (Nike & Ada aware).
-     - Excludes shorted/high-impedance electrodes from `<session_loc>/Impedances/`.
+     - Excludes shorted/high-impedance electrodes from `<session_loc>/Impedances/`
+       and intermittent crackling contacts (`p99.99 > GLITCH_P9999_UV`).
      - Groups concatenated conditions by `(ua_port, array_name)` because Port A (NSP 1-128)
        and Port B (NSP 129-256) record disjoint halves of each 8x8 array.
      - Attaches exact 2D 400 um pitch coordinates via `probeinterface.Probe`.
-  3. No CMR & Sparse-Grid SpyKING Circus 2 Sorting:
-     - NO Common Median Referencing (CMR) anywhere (`apply_preprocessing=False`).
-     - NO 1D axial motion/drift interpolation (`apply_motion_correction=False`).
-     - Trims upper band (`300-7000 Hz`, float32) and runs `spykingcircus2` with
-       `radius_um=100.0` (isolated per-contact clustering + OMP matching pursuit).
+  3. Per-Array Median CMR & Tridesclous 2 Sorting:
+     - Bandpass filters using `params.yaml` (`300-10000 Hz`, float32).
+     - Applies per-array median Common Reference (`USE_CMR=True`) and clips extreme
+       non-neural bursts (`CLIP_BURST_UV=250.0 uV`) so movement/chewing outliers do not
+       corrupt SVD/PCA features.
+     - Runs `tridesclous2` (`apply_preprocessing=False`, `apply_motion_correction=False`).
   4. VELES Scoped Concatenation & Iterative SpikeInterface GUI Curation:
      - Processes `M1i` by default (`SMA`, `PMd`, `M1s` selectable via `--arrays`,
        `RCP_UA_ARRAYS`, or `params.yaml` under `probes.UA.arrays_to_sort`).
@@ -104,12 +106,15 @@ DEFAULT_UA_ARRAYS: List[str] = ["M1i"]
 
 OVERWRITE: bool = False
 APPLY_QM_FILTER: bool = False
-LAUNCH_GUI: bool = False
+LAUNCH_GUI: bool = True
 GOOD_ONLY: bool = False
 
 PITCH_UM: float = 400.0
-BP_LOW_HZ: float = 300.0
-BP_HIGH_HZ: float = 7000.0
+BP_LOW_HZ: float = float(getattr(PARAMS, "highpass_hz", 300.0)) if PARAMS is not None else 300.0
+BP_HIGH_HZ: float = float(getattr(PARAMS, "lowpass_hz", 10000.0)) if PARAMS is not None else 10000.0
+USE_CMR: bool = True
+GLITCH_P9999_UV: float = 800.0  # Drop intermittent crackling contacts (e.g. UAe181: >1400 uV p99.99 despite 288 kOhm Z)
+CLIP_BURST_UV: float = 250.0    # Clip rare non-neural movement/chewing transients so SVD/PCA is uncorrupted
 # =============================================================================
 
 
@@ -178,19 +183,41 @@ def resolve_ua_arrays(
     return list(DEFAULT_UA_ARRAYS)
 
 
-def _build_sc2_params(n_jobs: int, chunk_duration: str) -> Dict[str, Any]:
+def _build_tdc2_params(n_jobs: int, chunk_duration: str) -> Dict[str, Any]:
     """
-    Configure SpyKING Circus 2 for sparse 400 um Utah arrays with NO CMR and NO motion correction.
+    Configure Tridesclous 2 for sparse 400 um Utah arrays (bandpass + median CMR applied upstream).
     """
-    sc2_params = ss.get_default_sorter_params("spykingcircus2")
-    sc2_params["apply_preprocessing"] = False  # Prevents internal bandpass + hidden CAR (>=32 ch)
-    sc2_params["apply_motion_correction"] = False
-    sc2_params["apply_whitening"] = True
-    sc2_params["general"]["radius_um"] = 100.0  # < 400 um pitch: isolated single-electrode clustering
-    sc2_params["min_firing_rate"] = 0.05
-    sc2_params["cleaning"]["min_snr"] = 4.0
-    sc2_params["job_kwargs"] = {"n_jobs": n_jobs, "chunk_duration": chunk_duration}
-    return sc2_params
+    tdc2_params = ss.get_default_sorter_params("tridesclous2")
+    tdc2_params["apply_preprocessing"] = False
+    tdc2_params["apply_motion_correction"] = False
+    tdc2_params["detect_threshold"] = 5.0
+    tdc2_params["min_firing_rate"] = 0.05
+    tdc2_params["job_kwargs"] = {"n_jobs": n_jobs, "chunk_duration": chunk_duration}
+    return tdc2_params
+
+
+def _detect_crackling_channels(
+    rec_pp,
+    candidate_ch_ids: List[str],
+    p9999_thresh_uv: float = GLITCH_P9999_UV,
+) -> List[str]:
+    """
+    Identify intermittent crackling/popping contacts that passed baseline impedance
+    testing (e.g. 288 kOhm at 1 kHz) yet emit >800 uV glitches during recording.
+    """
+    if not candidate_ch_ids or p9999_thresh_uv <= 0:
+        return []
+    rec_sub = rec_pp.select_channels(candidate_ch_ids)
+    n_s = rec_sub.get_num_samples()
+    win = min(n_s, int(60.0 * rec_sub.get_sampling_frequency()))
+    if win <= 0:
+        return []
+    tr_uv = rec_sub.get_traces(start_frame=0, end_frame=win, return_in_uV=True)
+    if rec_sub.get_num_channels() >= 3:
+        tr_uv = tr_uv - np.median(tr_uv, axis=1, keepdims=True)
+    p9999 = np.percentile(np.abs(tr_uv), 99.99, axis=0)
+    bad_glitch = [ch for ch, val in zip(candidate_ch_ids, p9999) if float(val) > p9999_thresh_uv]
+    return bad_glitch
 
 
 def run_sort_ua(
@@ -226,6 +253,8 @@ def run_sort_ua(
             metadata_csv = cands[0]
 
     target_arrays = resolve_ua_arrays(cli_arrays=arrays, params_obj=PARAMS)
+    env_launch = os.environ.get("RCP_UA_NO_GUI", "0") != "1"
+    effective_launch_gui = bool(launch_gui and env_launch and (curation_mode in ("auto", "prepare")))
     n_jobs = PARAMS.parallel_jobs if PARAMS and hasattr(PARAMS, "parallel_jobs") else 7
     chunk_dur = PARAMS.chunk if PARAMS and hasattr(PARAMS, "chunk") else "4s"
     si.set_global_job_kwargs(n_jobs=n_jobs, chunk_duration=chunk_dur, progress_bar=True)
@@ -242,7 +271,7 @@ def run_sort_ua(
 
     _log("=" * 72)
     _log(f"UTAH ARRAY SPIKE SORTING | Monkey: {monkey} | Arrays: {target_arrays}")
-    _log(f"Scope: {'all' if not process_only else process_only} | Sorter: spykingcircus2 (NO CMR)")
+    _log(f"Scope: {'all' if not process_only else process_only} | Sorter: tridesclous2 ({'Median CMR' if USE_CMR else 'No CMR'})")
     _log(f"Checkpoints root: {spikesorting_ua_root}")
     _log("=" * 72)
 
@@ -296,7 +325,21 @@ def run_sort_ua(
             _log(f"TARGET SCOPE: {scope_key} [{tag}] -> {concat_ckpt}")
             _log("-" * 72)
 
-            if (concat_ckpt / "sorting_pre_curation").exists() and not overwrite:
+            has_existing = (
+                (concat_ckpt / "analyzer_pre_slay").exists()
+                or (concat_ckpt / "analyzer_qm_filtered").exists()
+                or (concat_ckpt / "analyzer_manual").exists()
+                or (concat_ckpt / "sorting_pre_curation").exists()
+            )
+            if has_existing and not overwrite:
+                if not (
+                    (concat_ckpt / "analyzer_pre_slay").exists()
+                    or (concat_ckpt / "analyzer_qm_filtered").exists()
+                    or (concat_ckpt / "analyzer_manual").exists()
+                ):
+                    _log(f"[{scope_key}] Existing sorting at {concat_ckpt} has 0 candidate units (overwrite=False); skipping.")
+                    completed_ckpts.append(concat_ckpt)
+                    continue
                 _log(f"Existing sorting found at {concat_ckpt} (overwrite=False). Running curation workflow...")
                 postprocess_sorting(
                     concat_ckpt=concat_ckpt,
@@ -307,7 +350,7 @@ def run_sort_ua(
                     by_session_dir=by_session_dir,
                     cond_tag=tag,
                     apply_qm_filter=apply_qm_filter,
-                    launch_gui=launch_gui,
+                    launch_gui=effective_launch_gui,
                     probe_subdir=array_name,
                 )
                 completed_ckpts.append(concat_ckpt)
@@ -361,6 +404,14 @@ def run_sort_ua(
                 _log(f"[{scope_key}] No valid channels remaining after impedance/port filtering; skipping.")
                 continue
 
+            glitch_chs = _detect_crackling_channels(ref_rec, kept_ch_ids, p9999_thresh_uv=GLITCH_P9999_UV)
+            if glitch_chs:
+                _log(f"[{scope_key}] Excluding {len(glitch_chs)} crackling/glitch channel(s) (p99.99 > {GLITCH_P9999_UV:.0f} uV): {glitch_chs}")
+                kept_ch_ids = [ch for ch in kept_ch_ids if ch not in set(glitch_chs)]
+            if not kept_ch_ids:
+                _log(f"[{scope_key}] No valid channels remaining after glitch filtering; skipping.")
+                continue
+
             array_probe, kept_ch_ids, chan_meta = rcp.build_ua_array_probe(
                 repo_root=REPO_ROOT,
                 monkey=monkey,
@@ -369,21 +420,27 @@ def run_sort_ua(
                 port=port,
                 pitch_um=PITCH_UM,
             )
-            _log(f"[{scope_key}] Selected {len(kept_ch_ids)} good channels (400 um pitch, NO CMR).")
+            fs_ua = float(ref_rec.get_sampling_frequency())
+            hi_hz = min(BP_HIGH_HZ, fs_ua * 0.45)
+            _log(f"[{scope_key}] Selected {len(kept_ch_ids)} good channels (400 um pitch, BP {BP_LOW_HZ:.0f}-{hi_hz:.0f} Hz, {'Median CMR' if USE_CMR else 'No CMR'}).")
 
             per_sess_slices = []
             sess_names_kept: List[str] = []
             br_indices_kept: List[int] = []
-            fs_ua = float(ref_rec.get_sampling_frequency())
 
             for s_path, br_idx, _ in port_sessions:
                 rec_pp = pp_recs[s_path.name][0]
                 rec_arr = rec_pp.select_channels(kept_ch_ids)
                 rec_arr = rec_arr.set_probe(array_probe)
-                # Bandpass 300-7000 Hz (matches highpass_hz and trims HF noise) WITHOUT common_reference
-                hi_hz = min(BP_HIGH_HZ, fs_ua * 0.45)
-                rec_filt = spre.bandpass_filter(rec_arr, freq_min=BP_LOW_HZ, freq_max=hi_hz, dtype="float32")
-                per_sess_slices.append(rec_filt)
+                rec_proc = spre.bandpass_filter(rec_arr, freq_min=BP_LOW_HZ, freq_max=hi_hz, dtype="float32")
+                if USE_CMR and len(kept_ch_ids) >= 3:
+                    rec_proc = spre.common_reference(rec_proc, reference="global", operator="median")
+                if CLIP_BURST_UV and CLIP_BURST_UV > 0:
+                    gains = np.asarray(rec_proc.get_channel_gains(), dtype=float)
+                    med_gain = float(np.median(gains[gains > 0])) if np.any(gains > 0) else 1.0
+                    clip_native = float(CLIP_BURST_UV / med_gain)
+                    rec_proc = spre.clip(rec_proc, a_min=-clip_native, a_max=clip_native)
+                per_sess_slices.append(rec_proc)
                 sess_names_kept.append(s_path.name)
                 br_indices_kept.append(br_idx)
 
@@ -413,22 +470,22 @@ def run_sort_ua(
                     f,
                 )
 
-            # Run SpyKING Circus 2 (no CMR, no drift interpolation)
-            sc2_folder = concat_ckpt / "folder_SC2"
-            if sc2_folder.exists():
-                shutil.rmtree(sc2_folder, ignore_errors=True)
+            # Run Tridesclous 2 (per-channel SVD/PCA + template matching, no axial drift interpolation)
+            tdc2_folder = concat_ckpt / "folder_TDC2"
+            if tdc2_folder.exists():
+                shutil.rmtree(tdc2_folder, ignore_errors=True)
 
-            sc2_params = _build_sc2_params(n_jobs=n_jobs, chunk_duration=chunk_dur)
-            _log(f"[{scope_key}] Running spykingcircus2 (apply_preprocessing=False, apply_motion_correction=False, radius_um=100)...")
+            tdc2_params = _build_tdc2_params(n_jobs=n_jobs, chunk_duration=chunk_dur)
+            _log(f"[{scope_key}] Running tridesclous2 (apply_preprocessing=False, apply_motion_correction=False)...")
             sorting = ss.run_sorter(
-                sorter_name="spykingcircus2",
+                sorter_name="tridesclous2",
                 recording=rec_concat_saved,
-                folder=sc2_folder,
+                folder=tdc2_folder,
                 remove_existing_folder=True,
                 verbose=True,
-                **sc2_params,
+                **tdc2_params,
             )
-            _log(f"[{scope_key}] Raw spykingcircus2 sorting produced {len(sorting.unit_ids)} units.")
+            _log(f"[{scope_key}] Raw tridesclous2 sorting produced {len(sorting.unit_ids)} units.")
 
             if sorting.get_num_units() > 0:
                 sorting = scur.remove_duplicated_spikes(sorting)
@@ -489,7 +546,7 @@ def run_sort_ua(
                     by_session_dir=by_session_dir,
                     cond_tag=tag,
                     apply_qm_filter=apply_qm_filter,
-                    launch_gui=launch_gui,
+                    launch_gui=effective_launch_gui,
                     probe_subdir=array_name,
                 )
             else:
@@ -508,7 +565,7 @@ def run_sort_ua(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Sort Utah Array recordings per array using SpyKING Circus 2.")
+    parser = argparse.ArgumentParser(description="Sort Utah Array recordings per array using Tridesclous 2.")
     parser.add_argument("--session-dir", type=str, default=None, help="Session directory override.")
     parser.add_argument("--arrays", nargs="*", default=None, help="Arrays to sort (e.g. M1i SMA PMd M1s, or 'all').")
     parser.add_argument("--process-only", nargs="*", type=int, default=None, help="BR indices to sort.")

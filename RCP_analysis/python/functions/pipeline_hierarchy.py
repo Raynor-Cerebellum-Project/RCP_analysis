@@ -43,6 +43,7 @@ SCRIPT_STATUS_COLUMNS: dict[str, str] = {
     "plot_bin_counts_per_target.py": "plot_bin_counts",
     "plot_behavioral_rsa.py": "behavioral_rsa",
     "plot_lfp_rsa.py": "lfp_rsa",
+    "plot_units_reaching.py": "plot_inta_reaching",
     "plot_inta_reaching.py": "plot_inta_reaching",
 }
 
